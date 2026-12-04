@@ -1,0 +1,20 @@
+gpt2_124M_state_dict.pt
+# Model weights & checkpoints
+*.pt
+gpt-2/models/
+
+# Runtime SQLite database
+*.db
+*.db-wal
+*.db-shm
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Compiled C++ binaries
+Project start/network/orchestrator
+Project start/network/node
+
+# macOS
+.DS_Store

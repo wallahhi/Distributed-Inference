@@ -34,11 +34,18 @@ enum class MsgType : uint8_t {
   TASK_REQUEST = 0x30,
   INFER_TASK = 0x31,
   TASK_COMPLETE = 0x32,
+  CLEAR_CACHE = 0x33,
+  ALLOC_CONV_ID = 0x34,
+  REPLAY_TASK = 0x35,     // rebuild KV cache from a past input; never forwarded
+  REPLAY_FROM_LOG = 0x36, // orch -> node: send your log for a conversation to the next node
+  CLUSTER_STATUS = 0x37,  // Python -> orch: live status of every node (JSON reply)
+  PROGRESS = 0x38,        // worker -> node.cpp: one more layer finished
 
   // Node-to-Node Communication (0x40 - 0x4F)
   NODE_DATA = 0x40,
   NODE_ACK = 0x41,   // node's ACK, forwarded by orchestrator to Python
   NODE_ERROR = 0x42, // node's ERROR, forwarded by orchestrator to Python
+  HOP_ACK = 0x43,    // node -> previous node: "received conv X up to token N"
 
   // Status & Errors (0xFE - 0xFF)
   ACK = 0xFE,
@@ -75,12 +82,26 @@ inline std::string msg_type_name(MsgType type) {
     return "INFER_TASK";
   case MsgType::TASK_COMPLETE:
     return "TASK_COMPLETE";
+  case MsgType::CLEAR_CACHE:
+    return "CLEAR_CACHE";
+  case MsgType::ALLOC_CONV_ID:
+    return "ALLOC_CONV_ID";
+  case MsgType::REPLAY_TASK:
+    return "REPLAY_TASK";
+  case MsgType::REPLAY_FROM_LOG:
+    return "REPLAY_FROM_LOG";
+  case MsgType::CLUSTER_STATUS:
+    return "CLUSTER_STATUS";
+  case MsgType::PROGRESS:
+    return "PROGRESS";
   case MsgType::NODE_DATA:
     return "NODE_DATA";
   case MsgType::NODE_ACK:
     return "NODE_ACK";
   case MsgType::NODE_ERROR:
     return "NODE_ERROR";
+  case MsgType::HOP_ACK:
+    return "HOP_ACK";
   case MsgType::ACK:
     return "ACK";
   case MsgType::ERROR:
@@ -97,6 +118,10 @@ inline bool is_binary_payload(MsgType type) {
   case MsgType::TASK_COMPLETE:
   case MsgType::BANDWIDTH_PROBE:
   case MsgType::NODE_DATA:
+  case MsgType::REPLAY_TASK:
+  case MsgType::REPLAY_FROM_LOG:
+  case MsgType::HOP_ACK:
+  case MsgType::PROGRESS:
     return true;
   default:
     return false;
@@ -145,6 +170,73 @@ inline bool recv_all(int fd, void *data, size_t len) {
     total_recvd += static_cast<size_t>(recvd);
   }
   return true;
+}
+
+// ---- Big-endian helpers for binary payloads --------------------------------
+inline uint64_t read_be64(const std::string &s, size_t off) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) {
+    v = (v << 8) | static_cast<uint8_t>(s[off + i]);
+  }
+  return v;
+}
+
+inline uint32_t read_be32(const std::string &s, size_t off) {
+  uint32_t v = 0;
+  for (int i = 0; i < 4; ++i) {
+    v = (v << 8) | static_cast<uint8_t>(s[off + i]);
+  }
+  return v;
+}
+
+inline void write_be32(std::string &s, size_t off, uint32_t v) {
+  for (int i = 0; i < 4; ++i) {
+    s[off + i] = static_cast<char>((v >> (24 - 8 * i)) & 0xFF);
+  }
+}
+
+inline std::string be64(uint64_t v) {
+  std::string out(8, '\0');
+  for (int i = 0; i < 8; ++i) {
+    out[i] = static_cast<char>((v >> (56 - 8 * i)) & 0xFF);
+  }
+  return out;
+}
+
+inline std::string be32(uint32_t v) {
+  std::string out(4, '\0');
+  write_be32(out, 0, v);
+  return out;
+}
+
+// Activation payload header (INFER_TASK, REPLAY_TASK, TASK_COMPLETE):
+//   [conv_id u64][start_pos u32][generation u32][ndim u8][shape u32 * ndim][float32 data]
+// Shape is [batch, tokens, hidden], so `tokens` = shape[1].
+constexpr size_t ACT_GEN_OFFSET = 12;
+
+struct ActHeader {
+  bool ok = false;
+  uint64_t conv_id = 0;
+  uint32_t start_pos = 0;
+  uint32_t generation = 0;
+  uint32_t tokens = 0;
+};
+
+inline ActHeader parse_activation_header(const std::string &p) {
+  ActHeader h;
+  if (p.size() < 17) {
+    return h;
+  }
+  h.conv_id = read_be64(p, 0);
+  h.start_pos = read_be32(p, 8);
+  h.generation = read_be32(p, ACT_GEN_OFFSET);
+  uint8_t ndim = static_cast<uint8_t>(p[16]);
+  if (ndim < 2 || p.size() < 17 + 4u * ndim) {
+    return h;
+  }
+  h.tokens = read_be32(p, 17 + 4); // shape[1]
+  h.ok = true;
+  return h;
 }
 
 // Frame format: [1-byte MsgType] + [4-byte payload size] + [payload bytes]

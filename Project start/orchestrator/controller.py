@@ -2,10 +2,13 @@
 
 import argparse
 import json
+import re
+import select
 import socket
 import struct
+import time
 from enum import IntEnum
-from typing import Any, Tuple
+from typing import Any, Callable, Tuple
 
 import torch
 
@@ -27,9 +30,16 @@ class MsgType(IntEnum):
     TASK_REQUEST = 0x30
     INFER_TASK = 0x31
     TASK_COMPLETE = 0x32
+    CLEAR_CACHE = 0x33
+    ALLOC_CONV_ID = 0x34
+    REPLAY_TASK = 0x35
+    REPLAY_FROM_LOG = 0x36
+    CLUSTER_STATUS = 0x37
+    PROGRESS = 0x38
     NODE_DATA = 0x40
     NODE_ACK = 0x41    # node's ACK, forwarded by orchestrator.cpp
     NODE_ERROR = 0x42  # node's ERROR, forwarded by orchestrator.cpp
+    HOP_ACK = 0x43
     ACK = 0xFE
     ERROR = 0xFF
 
@@ -51,6 +61,19 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
 class NodeError(RuntimeError):
     """A node reported an error (forwarded by orchestrator.cpp as NODE_ERROR)."""
 
+    @property
+    def node_id(self) -> int | None:
+        return node_id_of(str(self))
+
+
+_NODE_TAG = re.compile(r"^\[node (\d+)\]")
+
+
+def node_id_of(message: str) -> int | None:
+    """Node ID from a forwarded message such as '[node 3] ...'."""
+    m = _NODE_TAG.match(message)
+    return int(m.group(1)) if m else None
+
 
 def _read_frame(sock: socket.socket) -> Tuple[MsgType, bytes]:
     raw_hdr = recv_exact(sock, HEADER_SIZE)
@@ -66,11 +89,12 @@ class OrchestratorClient:
     """Control connection to orchestrator.cpp (127.0.0.1:8079).
 
     Two kinds of messages arrive on this socket:
-      * Direct replies (ACK / ERROR) from orchestrator.cpp to each command we send.
+      * Direct replies (ACK / ERROR / CLUSTER_STATUS / ALLOC_CONV_ID) from
+        orchestrator.cpp to each command we send.
       * Asynchronous node events forwarded by orchestrator.cpp:
-          NODE_ACK      -> a node confirmed a command (stored in self.node_acks)
-          NODE_ERROR    -> a node failed or disconnected (raised as NodeError)
-          TASK_COMPLETE -> final hidden state from the last node (stored in self.completions)
+          NODE_ACK      -> a node confirmed a command (self.node_acks)
+          NODE_ERROR    -> a node failed, disconnected or lost its heartbeat (self.node_errors)
+          TASK_COMPLETE -> final hidden state from the last node (self.completions)
     Every command sent to a node produces exactly one NODE_ACK or NODE_ERROR.
     """
 
@@ -80,6 +104,7 @@ class OrchestratorClient:
         self.wait_timeout = wait_timeout
         self.sock: socket.socket | None = None
         self.node_acks: list[str] = []
+        self.node_errors: list[str] = []
         self.completions: list[bytes] = []
 
     def __enter__(self) -> "OrchestratorClient":
@@ -101,8 +126,21 @@ class OrchestratorClient:
             self.completions.append(payload)
             return True
         if msg_type == MsgType.NODE_ERROR:
-            raise NodeError(payload.decode("utf-8", errors="replace"))
+            self.node_errors.append(payload.decode("utf-8", errors="replace"))
+            return True
         return False
+
+    def _raise_node_error(self) -> None:
+        if self.node_errors:
+            raise NodeError(self.node_errors.pop(0))
+
+    def _read_reply(self) -> Tuple[MsgType, bytes]:
+        """Next direct reply, stashing any events that arrive before it."""
+        assert self.sock is not None
+        while True:
+            reply_type, reply = _read_frame(self.sock)
+            if not self._stash_event(reply_type, reply):
+                return reply_type, reply
 
     def _send_command(self, node_id: int, msg_type: MsgType, payload: bytes) -> Tuple[MsgType, str]:
         """Send [target_node_id (4B)] + [payload]; return orchestrator.cpp's direct reply."""
@@ -110,12 +148,8 @@ class OrchestratorClient:
         framed_payload = struct.pack("!i", node_id) + payload
         header = struct.pack(HEADER_FMT, int(msg_type), len(framed_payload))
         self.sock.sendall(header + framed_payload)
-
-        while True:
-            reply_type, reply = _read_frame(self.sock)
-            if self._stash_event(reply_type, reply):
-                continue
-            return reply_type, reply.decode("utf-8", errors="replace")
+        reply_type, reply = self._read_reply()
+        return reply_type, reply.decode("utf-8", errors="replace")
 
     def send_json(self, node_id: int, data: dict, msg_type: MsgType) -> Tuple[MsgType, str]:
         return self._send_command(node_id, msg_type, json.dumps(data).encode("utf-8"))
@@ -123,24 +157,83 @@ class OrchestratorClient:
     def send_bytes(self, node_id: int, raw: bytes, msg_type: MsgType) -> Tuple[MsgType, str]:
         return self._send_command(node_id, msg_type, raw)
 
+    def allocate_conv_id(self) -> int:
+        """Request a unique 64-bit conversation ID from orchestrator.cpp."""
+        assert self.sock is not None
+        self.sock.sendall(struct.pack(HEADER_FMT, int(MsgType.ALLOC_CONV_ID), 0))
+        reply_type, reply = self._read_reply()
+        if reply_type != MsgType.ALLOC_CONV_ID or len(reply) != 8:
+            raise RuntimeError(f"Failed to allocate conv_id: {reply_type.name}")
+        return int(struct.unpack("!Q", reply)[0])
+
+    def cluster_status(self) -> dict[str, Any]:
+        """Live view of every connected node: liveness plus its last heartbeat status."""
+        assert self.sock is not None
+        self.sock.sendall(struct.pack(HEADER_FMT, int(MsgType.CLUSTER_STATUS), 0))
+        reply_type, reply = self._read_reply()
+        if reply_type != MsgType.CLUSTER_STATUS:
+            raise RuntimeError(f"Unexpected reply to CLUSTER_STATUS: {reply_type.name}")
+        return json.loads(reply.decode("utf-8"))
+
+    def poll(self, timeout: float) -> None:
+        """Wait up to `timeout` seconds for one incoming event and stash it."""
+        assert self.sock is not None
+        ready, _, _ = select.select([self.sock], [], [], timeout)
+        if ready:
+            msg_type, payload = _read_frame(self.sock)
+            if not self._stash_event(msg_type, payload):
+                print(f"[Client] Ignoring unexpected {msg_type.name}")
+
     def wait_for_node_acks(self, expected_count: int) -> list[str]:
         """Block until `expected_count` node ACKs have arrived; raise on any node error."""
         assert self.sock is not None
         while len(self.node_acks) < expected_count:
+            self._raise_node_error()
             msg_type, payload = _read_frame(self.sock)
             if not self._stash_event(msg_type, payload):
                 raise RuntimeError(
                     f"Unexpected {msg_type.name} while waiting for node ACKs: "
                     f"{payload.decode('utf-8', errors='replace')}"
                 )
+        self._raise_node_error()
         confirmed = self.node_acks[:expected_count]
         del self.node_acks[:expected_count]
         return confirmed
+
+    def wait_acks_from(
+        self,
+        expected: dict[int, int],
+        timeout: float = 120.0,
+        ignore_error: Callable[[str], bool] | None = None,
+    ) -> None:
+        """Wait for a number of ACKs from each node; raise NodeError on any error
+        except those `ignore_error` says are leftovers from an earlier failure."""
+        remaining = {nid: n for nid, n in expected.items() if n > 0}
+        deadline = time.monotonic() + timeout
+        while remaining:
+            while self.node_errors:
+                err = self.node_errors.pop(0)
+                if ignore_error is not None and ignore_error(err):
+                    print(f"[Client] Ignoring leftover error: {err}")
+                    continue
+                raise NodeError(err)
+            while self.node_acks:
+                nid = node_id_of(self.node_acks.pop(0))
+                if nid in remaining:
+                    remaining[nid] -= 1
+                    if remaining[nid] == 0:
+                        del remaining[nid]
+            if not remaining:
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"Timed out waiting for ACKs from nodes {sorted(remaining)}")
+            self.poll(0.1)
 
     def wait_task_complete(self) -> bytes:
         """Block until the last node returns TASK_COMPLETE; raise on any node error."""
         assert self.sock is not None
         while not self.completions:
+            self._raise_node_error()
             msg_type, payload = _read_frame(self.sock)
             if not self._stash_event(msg_type, payload):
                 raise RuntimeError(
@@ -210,12 +303,31 @@ def build_dummy_state_dict(instructions: dict[str, Any]) -> dict[str, torch.Tens
     return sd
 
 
-def pack_activation_tensor(tensor: torch.Tensor) -> bytes:
-    """Pack an activation tensor as [ndim(u8)][shape(u32*ndim)][float32 bytes]."""
+def pack_activation_tensor(
+    tensor: torch.Tensor, conv_id: int = 1, start_pos: int = 0, generation: int = 0
+) -> bytes:
+    """Pack an activation tensor as
+    [conv_id(u64)][start_pos(u32)][generation(u32)][ndim(u8)][shape(u32*ndim)][float32 bytes].
+
+    start_pos  = position of the first token in this tensor = number of tokens each
+                 node must already have in its KV cache for this conversation.
+    generation = the chain version; nodes drop activations from an older one.
+    """
     t = tensor.detach().to(dtype=torch.float32, device="cpu").contiguous()
     shape = list(t.shape)
-    hdr = struct.pack(f"!B{len(shape)}I", len(shape), *shape)
+    hdr = struct.pack(f"!QIIB{len(shape)}I", conv_id, start_pos, generation, len(shape), *shape)
     return hdr + t.numpy().tobytes()
+
+
+def unpack_activation_tensor(payload: bytes) -> tuple[int, int, int, torch.Tensor]:
+    """Inverse of pack_activation_tensor: (conv_id, start_pos, generation, tensor)."""
+    conv_id, start_pos, generation, ndim = struct.unpack("!QIIB", payload[:17])
+    offset = 17
+    shape = struct.unpack(f"!{ndim}I", payload[offset : offset + 4 * ndim])
+    offset += 4 * ndim
+    raw_floats = bytearray(payload[offset:])
+    tensor = torch.frombuffer(raw_floats, dtype=torch.float32).reshape(shape)
+    return conv_id, start_pos, generation, tensor
 
 
 if __name__ == "__main__":

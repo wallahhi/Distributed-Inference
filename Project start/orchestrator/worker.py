@@ -1,8 +1,24 @@
-"""Orchestrator-side GPT-2 preprocessing (embeddings) & output prediction worker."""
+"""Orchestrator-side GPT-2 driver: embeddings, next-token prediction, and fault recovery.
+
+Normal path (no extra messages per token):
+    Python -> node 1 -> node 2 -> ... -> last node -> orchestrator -> Python
+
+While waiting for each step, the controller watches the cluster (heartbeat
+status from orchestrator.cpp, node errors) and, when something fails:
+    1. diagnoses which stage failed and how (dead, hung, broken link, ...),
+    2. replaces the failed node with a spare and bumps the chain generation,
+    3. rebuilds the replacement's KV cache by replaying the previous node's log
+       (or, for stage 1, from Python's own tokens),
+    4. resends the step from stage 1. Every node cuts its cache back to the
+       step's start, so the resend is always safe.
+If the previous node's log is unusable, it falls back to a full re-prefill.
+"""
 
 import argparse
-from pathlib import Path
 import struct
+import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import tiktoken
@@ -11,26 +27,17 @@ import torch.nn.functional as F
 
 from controller import (
     MsgType,
+    NodeError,
     OrchestratorClient,
-    build_dummy_state_dict,
+    node_id_of,
     pack_activation_tensor,
     send_weights_for_node,
+    unpack_activation_tensor,
 )
-from db import get_connection, get_online_nodes
 from instructions import GPT2_SMALL_CONFIG, build_node_instructions, partition_layers
 
 
 DEFAULT_SD_PATH = Path(__file__).resolve().parent / "gpt2_124M_state_dict.pt"
-
-
-def unpack_activation_tensor(payload: bytes) -> torch.Tensor:
-    (ndim,) = struct.unpack("!B", payload[:1])
-    offset = 1
-    shape = struct.unpack(f"!{ndim}I", payload[offset : offset + 4 * ndim])
-    offset += 4 * ndim
-    raw_floats = bytearray(payload[offset:])
-    return torch.frombuffer(raw_floats, dtype=torch.float32).reshape(shape)
-
 
 _GPT2_ENC = tiktoken.get_encoding("gpt2")
 
@@ -45,31 +52,21 @@ def decode_token(token_id: int) -> str:
     return _GPT2_ENC.decode([token_id])
 
 
-def load_or_build_state_dict(
-    node_instructions: list[dict[str, Any]],
-    sd_path: Path = DEFAULT_SD_PATH,
-) -> dict[str, torch.Tensor]:
-    if sd_path.exists():
-        print(f"[OrchWorker] Loading real GPT-2 weights from {sd_path}")
-        return torch.load(sd_path, map_location="cpu", weights_only=True)
-
-    print("[OrchWorker] No extracted checkpoint found; using dummy GPT-2 weights for pipeline test.")
-    cfg = GPT2_SMALL_CONFIG
-    sd: dict[str, torch.Tensor] = {
-        "transformer.wte.weight": torch.randn(cfg["vocab_size"], cfg["n_embd"], dtype=torch.float32) * 0.02,
-        "transformer.wpe.weight": torch.randn(cfg["n_positions"], cfg["n_embd"], dtype=torch.float32) * 0.01,
-        "transformer.ln_f.weight": torch.ones(cfg["n_embd"], dtype=torch.float32),
-        "transformer.ln_f.bias": torch.zeros(cfg["n_embd"], dtype=torch.float32),
-    }
-    for inst in node_instructions:
-        sd.update(build_dummy_state_dict(inst))
-    return sd
+def load_state_dict(sd_path: Path = DEFAULT_SD_PATH) -> dict[str, torch.Tensor]:
+    if not sd_path.exists():
+        raise FileNotFoundError(
+            f"No weights found at {sd_path}. Run extract_weights.py first."
+        )
+    print(f"[OrchWorker] Loading GPT-2 weights from {sd_path}")
+    return torch.load(sd_path, map_location="cpu", weights_only=True)
 
 
 @torch.no_grad()
-def preprocess_embeddings(token_ids: list[int], state_dict: dict[str, torch.Tensor]) -> torch.Tensor:
+def preprocess_embeddings(
+    token_ids: list[int], state_dict: dict[str, torch.Tensor], start_pos: int = 0
+) -> torch.Tensor:
     idx = torch.tensor([token_ids], dtype=torch.long)  # [1, T]
-    pos = torch.arange(len(token_ids), dtype=torch.long).unsqueeze(0)
+    pos = torch.arange(start_pos, start_pos + len(token_ids), dtype=torch.long).unsqueeze(0)
     wte = state_dict["transformer.wte.weight"]
     wpe = state_dict["transformer.wpe.weight"]
     return wte[idx] + wpe[pos]  # [1, T, n_embd]
@@ -88,95 +85,452 @@ def predict_next_token(hidden: torch.Tensor, state_dict: dict[str, torch.Tensor]
     return next_id, decode_token(next_id)
 
 
+@dataclass
+class Failure:
+    kind: str          # dead | hung | worker_down | link | node_error | state_mismatch | result_lost | stalled | deadline
+    stage: int | None  # index in the chain (None = no single stage to blame)
+    detail: str
+
+
+class StepFailure(Exception):
+    def __init__(self, failure: Failure) -> None:
+        super().__init__(failure.detail)
+        self.failure = failure
+
+
+class Pipeline:
+    """One conversation running on a chain of nodes, with fault recovery."""
+
+    def __init__(
+        self,
+        client: OrchestratorClient,
+        state_dict: dict[str, torch.Tensor],
+        insts: list[dict[str, Any]],
+        chain: list[int],
+        conv_id: int,
+        hb_ms: int,
+        hang_s: float,
+        stall_s: float,
+        step_deadline_s: float,
+        max_recoveries: int,
+    ) -> None:
+        self.client = client
+        self.sd = state_dict
+        self.insts = insts
+        self.chain = chain
+        self.conv_id = conv_id
+        self.gen = 1
+        self.hb_s = hb_ms / 1000.0
+        self.hang_s = hang_s
+        self.stall_s = stall_s
+        self.step_deadline_s = step_deadline_s
+        self.max_recoveries = max_recoveries
+        self.banned: set[int] = set()
+        self.link_failures: dict[int, int] = {}
+        self.recoveries = 0
+        self.tokens: list[int] = []
+        # Stages replaced during recovery whose KV cache still has to be rebuilt.
+        # Kept across attempts, because recovery itself can be interrupted.
+        self.needs_rebuild: set[int] = set()
+
+    # ---- setup ---------------------------------------------------------------
+    def _nodes(self) -> dict[int, dict[str, Any]]:
+        return {int(n["id"]): n for n in self.client.cluster_status()["nodes"]}
+
+    def _check_reply(self, nid: int, what: str, rtype: MsgType, rmsg: str) -> None:
+        """A command to a chain node was refused: that node is gone (a new failure)."""
+        if rtype == MsgType.ACK:
+            return
+        if nid in self.chain:
+            raise StepFailure(Failure("dead", self.chain.index(nid), f"{what} for node {nid} refused: {rmsg}"))
+        raise RuntimeError(f"{what} for node {nid} rejected: {rmsg}")
+
+    def _wait_acks(self, expected: dict[int, int]) -> None:
+        """Wait for node ACKs; a chain node failing meanwhile becomes a new failure."""
+        try:
+            self.client.wait_acks_from(expected, ignore_error=self._is_leftover)
+        except NodeError as exc:
+            failure = self._failure_from_error(str(exc))
+            if failure is None:
+                raise
+            raise StepFailure(failure) from exc
+
+    def _assign(self, stage: int) -> int:
+        """Send instructions + weights for `stage` to its node. Returns ACKs to expect."""
+        nid, inst = self.chain[stage], self.insts[stage]
+        rtype, rmsg = self.client.send_json(nid, inst, MsgType.ASSIGN_CHAIN)
+        self._check_reply(nid, "ASSIGN_CHAIN", rtype, rmsg)
+        count = send_weights_for_node(self.client, nid, inst, self.sd)
+        print(f"[Setup] Node {nid}: layers {inst['layer_start']}-{inst['layer_end']}, {count} weight tensors")
+        return 1 + count
+
+    def _wire(self, nodes: dict[int, dict[str, Any]], expected: dict[int, int]) -> None:
+        """Point every stage at the next one (the last at the orchestrator), with the current generation."""
+        for s, nid in enumerate(self.chain):
+            if nid not in nodes:
+                raise StepFailure(Failure("dead", s, f"node {nid} is no longer connected"))
+            if s + 1 < len(self.chain):
+                if self.chain[s + 1] not in nodes:
+                    raise StepFailure(Failure("dead", s + 1, f"node {self.chain[s + 1]} is no longer connected"))
+                nxt = nodes[self.chain[s + 1]]
+                payload = f"{nxt['ip']} {nxt['port']} {self.gen}"
+            else:
+                payload = f"ORCH {self.gen}"
+            rtype, rmsg = self.client.send_bytes(nid, payload.encode("utf-8"), MsgType.JOIN_PEER)
+            self._check_reply(nid, "JOIN_PEER", rtype, rmsg)
+            expected[nid] = expected.get(nid, 0) + 1
+
+    def _is_leftover(self, err: str) -> bool:
+        """Errors caused by the failure being repaired (old links, replaced nodes)."""
+        low = err.lower()
+        return (node_id_of(err) not in self.chain or "no hop_ack" in low
+                or "connection to next node lost" in low or "no next hop" in low)
+
+    def setup(self) -> None:
+        nodes = self._nodes()
+        expected: dict[int, int] = {}
+        for s in range(len(self.chain)):
+            expected[self.chain[s]] = expected.get(self.chain[s], 0) + self._assign(s)
+        self._wire(nodes, expected)
+        self.client.wait_acks_from(expected)
+        print(f"[Setup] Chain {self.chain} ready (generation {self.gen})")
+
+    # ---- one step ------------------------------------------------------------
+    def _take_completion(self, start: int) -> torch.Tensor | None:
+        while self.client.completions:
+            payload = self.client.completions.pop(0)
+            conv, sp, gen, hidden = unpack_activation_tensor(payload)
+            if conv == self.conv_id and gen == self.gen and sp == start:
+                return hidden
+            print(f"[Monitor] Dropped stale result (conv {conv}, pos {sp}, generation {gen})")
+        return None
+
+    def _failure_from_error(self, msg: str) -> Failure | None:
+        nid = node_id_of(msg)
+        if nid is None or nid not in self.chain:
+            print(f"[Monitor] Ignoring event from a node outside the chain: {msg}")
+            return None
+        s = self.chain.index(nid)
+        low = msg.lower()
+        if "heartbeat lost" in low or "disconnected" in low:
+            return Failure("dead", s, msg)
+        link_symptoms = ("no hop_ack", "connection to next node lost", "no next hop",
+                         "send to next node failed", "failed to connect to peer")
+        if any(sym in low for sym in link_symptoms):
+            # The sender is fine; delivery to the next stage failed. Whether the
+            # link or the next node is at fault is decided during recovery.
+            return Failure("link", min(s + 1, len(self.chain) - 1), msg)
+        if "kv cache mismatch" in low:
+            return Failure("state_mismatch", s, msg)
+        return Failure("node_error", s, msg)
+
+    def _diagnose(
+        self, status: dict[str, Any], start: int, end: int, watch: dict[Any, Any], now: float
+    ) -> Failure | None:
+        nodes = {int(n["id"]): n for n in status["nodes"]}
+        misses = status.get("hb_misses", 3)
+
+        # 1. Liveness and worker health of every stage.
+        for s, nid in enumerate(self.chain):
+            n = nodes.get(nid)
+            if n is None:
+                return Failure("dead", s, f"node {nid} is no longer connected")
+            if not n["alive"]:
+                return Failure("dead", s, f"node {nid} missed {misses} heartbeats")
+            if not n["status"].get("worker_ok", True):
+                return Failure("worker_down", s, f"node {nid}'s PyTorch worker is not running")
+
+        # 2. Locate the token: the first stage that hasn't finished this step.
+        #    Counters only ever increase, so a slightly old reading is just
+        #    behind, never contradictory.
+        def processed(nid: int) -> int:
+            conv = nodes[nid]["status"].get("convs", {}).get(str(self.conv_id), {})
+            return int(conv.get("processed", 0))
+
+        loc = next((s for s, nid in enumerate(self.chain) if processed(nid) < end), None)
+        if loc is None:
+            since = watch.setdefault("all_done", now)
+            if now - since > max(2.0, 4 * self.hb_s):
+                return Failure("result_lost", None, "every stage finished the step but the result never arrived")
+            return None
+        watch.pop("all_done", None)
+
+        # 3. Is the stage holding the token making progress?
+        nid = self.chain[loc]
+        st = nodes[nid]["status"]
+        busy = st.get("busy")
+        if busy and int(busy.get("conv", -1)) == self.conv_id:
+            watch.pop(("idle", nid), None)
+            prog = int(st.get("progress", 0))
+            prev = watch.get(("prog", nid))
+            if prev is None or prev[0] != prog:
+                watch[("prog", nid)] = (prog, now)
+            elif now - prev[1] >= self.hang_s:
+                return Failure("hung", loc, f"node {nid} is computing pos {busy.get('pos')} "
+                                            f"but finished no layer for {now - prev[1]:.1f}s")
+        else:
+            since = watch.setdefault(("idle", nid), now)
+            if now - since >= self.stall_s:
+                return Failure("stalled", loc, f"the token has not reached node {nid} for {now - since:.1f}s")
+        return None
+
+    def run_step(self, start: int, new_tokens: list[int]) -> torch.Tensor:
+        end = start + len(new_tokens)
+        x = preprocess_embeddings(new_tokens, self.sd, start_pos=start)
+        packet = pack_activation_tensor(x, conv_id=self.conv_id, start_pos=start, generation=self.gen)
+        rtype, rmsg = self.client.send_bytes(self.chain[0], packet, MsgType.INFER_TASK)
+        if rtype != MsgType.ACK:
+            raise StepFailure(Failure("dead", 0, f"could not dispatch to node {self.chain[0]}: {rmsg}"))
+
+        t0 = time.monotonic()
+        last_check = 0.0
+        watch: dict[Any, Any] = {}
+        while True:
+            hidden = self._take_completion(start)
+            if hidden is not None:
+                return hidden
+            while self.client.node_errors:
+                failure = self._failure_from_error(self.client.node_errors.pop(0))
+                if failure is not None:
+                    raise StepFailure(failure)
+            now = time.monotonic()
+            if now - last_check >= self.hb_s:
+                last_check = now
+                failure = self._diagnose(self.client.cluster_status(), start, end, watch, now)
+                if failure is not None:
+                    raise StepFailure(failure)
+            if now - t0 > self.step_deadline_s:
+                # Safety net only: the checks above should always fire first.
+                raise StepFailure(Failure("deadline", None, f"step took over {self.step_deadline_s:.0f}s"))
+            self.client.poll(0.05)
+
+    # ---- recovery ------------------------------------------------------------
+    def _pick_spare(self, nodes: dict[int, dict[str, Any]]) -> int | None:
+        for nid in sorted(nodes):
+            n = nodes[nid]
+            if nid in self.chain or nid in self.banned:
+                continue
+            if n["alive"] and n["status"].get("worker_ok", True):
+                return nid
+        return None
+
+    def recover(self, f: Failure, committed: int) -> int:
+        """Repair the chain; return how many tokens every stage now holds in its cache."""
+        self.recoveries += 1
+        if self.recoveries > self.max_recoveries:
+            raise RuntimeError(f"Giving up after {self.max_recoveries} recoveries (last: {f.detail})")
+        where = f"stage {f.stage + 1} (node {self.chain[f.stage]})" if f.stage is not None else "the chain"
+        print(f"\n[Recovery] {f.kind.upper()} at {where}: {f.detail}")
+
+        if f.kind == "result_lost":
+            print("[Recovery] Resending the step (nodes cut their caches back, so this is safe)")
+            return committed
+        if f.kind == "state_mismatch":
+            print("[Recovery] A node's cache disagrees with the conversation: full re-prefill")
+            return 0
+
+        nodes = self._nodes()
+        bad: set[int] = set()
+        if f.kind == "link":
+            self.link_failures[f.stage] = self.link_failures.get(f.stage, 0) + 1
+            if self.link_failures[f.stage] >= 2:
+                bad.add(f.stage)
+            else:
+                print("[Recovery] First delivery failure on this link: reconnecting without replacing")
+        elif f.stage is not None:
+            bad.add(f.stage)
+        # Anything else in the chain that is down right now gets replaced too.
+        for s, nid in enumerate(self.chain):
+            n = nodes.get(nid)
+            if n is None or not n["alive"] or not n["status"].get("worker_ok", True):
+                bad.add(s)
+
+        for s in sorted(bad):
+            old = self.chain[s]
+            self.banned.add(old)
+            self.needs_rebuild.add(s)
+            spare = self._pick_spare(nodes)
+            if spare is None:
+                raise RuntimeError(f"No spare node to replace stage {s + 1} (node {old}). "
+                                   "Start another node and run again.")
+            self.chain[s] = spare
+            inst = self.insts[s]
+            print(f"[Recovery] Stage {s + 1} (layers {inst['layer_start']}-{inst['layer_end']}): "
+                  f"node {old} -> node {spare}")
+
+        # New generation: anything still in flight from the old chain is now stale.
+        self.gen += 1
+        self.client.node_errors[:] = [e for e in self.client.node_errors if not self._is_leftover(e)]
+        expected: dict[int, int] = {}
+        for s in sorted(bad):
+            nid = self.chain[s]
+            expected[nid] = expected.get(nid, 0) + self._assign(s)
+        self._wire(self._nodes(), expected)
+        self._wait_acks(expected)
+        print(f"[Recovery] Chain is now {self.chain} (generation {self.gen})")
+
+        rebuild = sorted(self.needs_rebuild)
+        if committed == 0 or not rebuild:
+            self.needs_rebuild.clear()
+            return committed
+        if any(s > 0 and (s - 1) in self.needs_rebuild for s in rebuild):
+            self.needs_rebuild.clear()
+            print("[Recovery] Two neighbouring stages were replaced, so the previous node's log is gone: "
+                  "full re-prefill")
+            return 0
+
+        # Rebuild each replacement's KV cache for the tokens every stage already holds.
+        expected = {}
+        for s in rebuild:
+            if s == 0:
+                x = preprocess_embeddings(self.tokens[:committed], self.sd, start_pos=0)
+                pkt = pack_activation_tensor(x, conv_id=self.conv_id, start_pos=0, generation=self.gen)
+                self.client.send_bytes(self.chain[0], pkt, MsgType.REPLAY_TASK)
+                expected[self.chain[0]] = expected.get(self.chain[0], 0) + 1
+                print(f"[Recovery] Python replays {committed} tokens to node {self.chain[0]}")
+            else:
+                prev = self.chain[s - 1]
+                self.client.send_bytes(prev, struct.pack("!QI", self.conv_id, committed), MsgType.REPLAY_FROM_LOG)
+                expected[prev] = expected.get(prev, 0) + 1
+                print(f"[Recovery] Node {prev} replays its log ({committed} tokens) to node {self.chain[s]}")
+        try:
+            self.client.wait_acks_from(expected, ignore_error=self._is_leftover)
+        except NodeError as exc:
+            print(f"[Recovery] Replay failed ({exc}): full re-prefill")
+            self.needs_rebuild.clear()
+            return 0
+        self.needs_rebuild.clear()
+        return committed
+
+    # ---- generation ----------------------------------------------------------
+    def generate(self, prompt: str, max_new_tokens: int, on_step=None) -> str:
+        self.tokens = tokenize(prompt)
+        n_prompt = len(self.tokens)
+        limit = int(GPT2_SMALL_CONFIG["n_positions"])
+        if n_prompt + max_new_tokens > limit:
+            raise ValueError(f"Prompt ({n_prompt} tokens) + {max_new_tokens} new tokens exceeds "
+                             f"GPT-2's context window of {limit} tokens")
+        text = prompt
+        committed = 0  # tokens every stage holds in its KV cache
+        while len(self.tokens) - n_prompt < max_new_tokens:
+            start = committed
+            new_tokens = self.tokens[committed:]
+            try:
+                hidden = self.run_step(start, new_tokens)
+            except StepFailure as exc:
+                failure = exc.failure
+                while True:
+                    try:
+                        committed = self.recover(failure, committed)
+                        break
+                    except StepFailure as again:
+                        # Another node failed while we were repairing: start over
+                        # with the new picture (recovery must survive failures too).
+                        print(f"[Recovery] Interrupted: {again.failure.detail}")
+                        failure = again.failure
+                continue
+            committed = start + len(new_tokens)
+            if on_step is not None:
+                on_step(hidden)
+            next_id, next_tok = predict_next_token(hidden, self.sd)
+            self.tokens.append(next_id)
+            text += next_tok
+            print(f"[Token {len(self.tokens) - n_prompt}] id={next_id} text={next_tok!r} "
+                  f"(chain {self.chain}, generation {self.gen})")
+        return text
+
+    def cleanup(self) -> None:
+        # Replaced nodes that are still connected (hung, paused, slow) also hold
+        # this conversation's cache and log: tell them too, without waiting.
+        connected = set(self._nodes())
+        for nid in sorted(self.banned & connected):
+            self.client.send_bytes(nid, struct.pack("!Q", self.conv_id), MsgType.CLEAR_CACHE)
+            print(f"[Cleanup] Asked replaced node {nid} to drop conv_id={self.conv_id} (not waiting)")
+        expected: dict[int, int] = {}
+        for nid in self.chain:
+            rtype, _ = self.client.send_bytes(nid, struct.pack("!Q", self.conv_id), MsgType.CLEAR_CACHE)
+            if rtype == MsgType.ACK:
+                expected[nid] = expected.get(nid, 0) + 1
+        try:
+            self.client.wait_acks_from(expected, timeout=30, ignore_error=self._is_leftover)
+            print(f"[Cleanup] Cleared KV cache for conv_id={self.conv_id} on {len(expected)} nodes.")
+        except (NodeError, TimeoutError) as exc:
+            print(f"[Cleanup] Could not confirm cache cleanup: {exc}")
+
+
 def run_distributed_inference(
     prompt: str,
     n_layers: int = 2,
     max_new_tokens: int = 3,
-) -> None:
-    with get_connection() as conn:
-        online = get_online_nodes(conn)
-
-    if not online:
-        raise RuntimeError("No online nodes found in cluster.db")
-
-    # Sort deterministically by node id so chain order is unambiguous
-    online.sort(key=lambda n: int(n["id"]))
-    node_ids = [int(n["id"]) for n in online]
-    node_ips = [str(n["ip_address"]) for n in online]
-    node_ports = [int(n["listen_port"]) for n in online]
-    print(f"[OrchWorker] Active chain from DB: {list(zip(node_ids, node_ips, node_ports))}")
-
-    ranges = partition_layers(n_layers, len(node_ids))
-    node_insts = [build_node_instructions(s, e) for s, e in ranges]
-    state_dict = load_or_build_state_dict(node_insts)
+    conv_id: int | None = None,
+    stages: int | None = None,
+    hang_ms: int = 3000,
+    stall_s: float = 10.0,
+    step_deadline_s: float = 120.0,
+    max_recoveries: int = 5,
+    on_step=None,
+) -> dict[str, Any]:
+    limit = int(GPT2_SMALL_CONFIG["n_positions"])
+    if len(tokenize(prompt)) + max_new_tokens > limit:
+        raise ValueError(f"Prompt + {max_new_tokens} new tokens exceeds GPT-2's context window of {limit} tokens")
 
     with OrchestratorClient() as client:
-        assert client.sock is not None
+        status = client.cluster_status()
+        alive = sorted(
+            int(n["id"]) for n in status["nodes"]
+            if n["alive"] and n["status"].get("worker_ok", True)
+        )
+        if not alive:
+            raise RuntimeError("No live nodes connected to the orchestrator")
+        n_stages = stages or len(alive)
+        if n_stages > len(alive):
+            raise RuntimeError(f"{n_stages} stages requested but only {len(alive)} live nodes")
+        chain = alive[:n_stages]
+        spares = alive[n_stages:]
+        print(f"[OrchWorker] Chain {chain}, spares {spares or 'none (a failure cannot be recovered)'}")
 
-        # 1. Link chain: Node[i] -> Node[i+1]; the last node is told "ORCH",
-        #    meaning it returns TASK_COMPLETE over its existing orchestrator link.
-        expected_acks = 0
-        for i in range(len(node_ids)):
-            if i + 1 < len(node_ids):
-                join_payload = f"{node_ips[i + 1]} {node_ports[i + 1]}"
-            else:
-                join_payload = "ORCH"
-            rtype, rmsg = client.send_bytes(node_ids[i], join_payload.encode("utf-8"), MsgType.JOIN_PEER)
-            print(f"[Setup] Node {node_ids[i]} JOIN_PEER -> {join_payload} [{rtype.name}]: {rmsg}")
-            if rtype != MsgType.ACK:
-                raise RuntimeError(f"JOIN_PEER for node {node_ids[i]} rejected: {rmsg}")
-            expected_acks += 1
+        ranges = partition_layers(n_layers, n_stages)
+        insts = [build_node_instructions(s, e) for s, e in ranges]
+        state_dict = load_state_dict()
 
-        # 2. Send instructions & weights to each node
-        for nid, inst in zip(node_ids, node_insts):
-            rtype, rmsg = client.send_json(nid, inst, MsgType.ASSIGN_CHAIN)
-            print(f"[Setup] Node {nid} ASSIGN_CHAIN [{rtype.name}]: {rmsg}")
-            if rtype != MsgType.ACK:
-                raise RuntimeError(f"ASSIGN_CHAIN for node {nid} rejected: {rmsg}")
-            expected_acks += 1
-            cnt = send_weights_for_node(client, nid, inst, state_dict)
-            print(f"[Setup] Node {nid} loaded {cnt} weight tensors")
-            expected_acks += cnt
+        if conv_id is None:
+            conv_id = client.allocate_conv_id()
+        print(f"[OrchWorker] Orchestrator assigned conv_id={conv_id}")
 
-        # Wait for every node to confirm JOIN_PEER, ASSIGN_CHAIN, and all LOAD_WEIGHTS
-        client.wait_for_node_acks(expected_acks)
-        print(f"[Setup] Confirmed {expected_acks} node ACKs across all nodes; starting generation.")
-
-        # 3. Autoregressive token generation loop
-        tokens = tokenize(prompt)
-        generated_text = prompt
-
-        for step in range(max_new_tokens):
-            x = preprocess_embeddings(tokens, state_dict)
-            rtype, rmsg = client.send_bytes(
-                node_ids[0], pack_activation_tensor(x), MsgType.INFER_TASK
-            )
-            if rtype != MsgType.ACK:
-                raise RuntimeError(f"Failed to dispatch INFER_TASK: {rmsg}")
-
-            # Wait for final node to return TASK_COMPLETE through orchestrator.cpp
-            # (raises NodeError if any node in the chain reports a failure)
-            res_payload = client.wait_task_complete()
-
-            hidden_out = unpack_activation_tensor(res_payload)
-            next_id, next_tok = predict_next_token(hidden_out, state_dict)
-            tokens.append(next_id)
-            generated_text += next_tok
-            print(f"[Token {step + 1}] id={next_id} text={next_tok!r}")
-
-        print(f"\n=== Final Output ===\n{generated_text}")
+        pipe = Pipeline(
+            client, state_dict, insts, chain, conv_id,
+            hb_ms=int(status.get("hb_ms", 500)),
+            hang_s=hang_ms / 1000.0,
+            stall_s=stall_s,
+            step_deadline_s=step_deadline_s,
+            max_recoveries=max_recoveries,
+        )
+        pipe.setup()
+        text = pipe.generate(prompt, max_new_tokens, on_step=on_step)
+        pipe.cleanup()
+        print(f"\n=== Final Output ===\n{text}")
+        if pipe.recoveries:
+            print(f"(recovered from {pipe.recoveries} failure(s); final chain {pipe.chain})")
+        return {"text": text, "tokens": pipe.tokens, "recoveries": pipe.recoveries, "chain": pipe.chain}
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Orchestrator preprocessing & prediction worker.")
+    parser = argparse.ArgumentParser(description="Orchestrator preprocessing, prediction and fault recovery.")
     parser.add_argument("--prompt", default="Hello AI", help="Input prompt text")
     parser.add_argument("--layers", type=int, default=2, help="Number of GPT-2 layers to run")
     parser.add_argument("--tokens", type=int, default=3, help="Number of tokens to generate")
+    parser.add_argument("--stages", type=int, default=None,
+                        help="Nodes in the chain (default: all live nodes). Extra live nodes are spares.")
+    parser.add_argument("--hang-ms", type=int, default=3000,
+                        help="A busy node with no finished layer for this long counts as hung")
+    parser.add_argument("--conv-id", type=int, default=None, help="Optional conversation ID (auto-assigned if omitted)")
     args = parser.parse_args()
 
     run_distributed_inference(
         prompt=args.prompt,
         n_layers=args.layers,
         max_new_tokens=args.tokens,
+        conv_id=args.conv_id,
+        stages=args.stages,
+        hang_ms=args.hang_ms,
     )
-

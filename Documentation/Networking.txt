@@ -1,0 +1,32 @@
+
+
+______------------- NETWORK PROTOCOLS ------------________
+
+- Our current system works on TCP based websockets, where data is sent in form of byte stream.
+- First step of our system is to establish connection between nodes and the orchestrator. For that we use TCP sockets.
+- Now how does TCP socket form? 
+    (1) SOCKET(AF_INET,SOCK_STREAM,0)-> returns a file descriptor for socket
+    (2) BIND(file descriptor, *sockaddr_in, len(sockaddr_in)). IP address is stored in custom DS sock_addr in format of struct sockaddr_in {AF_INET, PORT number, IP address, NULL}
+    (3) LISTEN(file_descriptor,count) -> this opens the port tolisten to in-coming connections. count tells how many connection it can make at once.
+    (4) ACCEPT(file_descriptor, *sockaddr_in, len(*sockaddr_in)) -> This is used to accept incoming connections. -> we pass sockaddr_inas pointer, when node connects, the values in pointer is filled by the incoming connection. we return a new file descriptor for the incoming connection.
+    (5) CONNECT(file_descriptor, *sockaddr_in, len(sockaddr_in)) -> This is used to connect to a server. -> we pass sockaddr_inas pointer, it connects to the server and fills the values in pointer
+
+- Custom network protocol:
+    (1) we have made a custom message protocol where: 1st byte is for MESSAGE_TYPE, next 4 bytes is for MESSSAGE_SIZE, and rest of the bytes are the MESSAGE.
+    (2) now we have defined all message types in PROTOCOL.hpp
+    (3) we send messages by: -first sending a frame (MESSAGE_TYPE+ MESSSAGE_SIZE)
+                             - once that frame is received, send the actual message
+    (4) as TCP sends byte stream of messages, it sends or accepts random amount of message size from buffer, so to resolve this we use while loop to send the messages.
+        - while(bytes_sent < total_size){
+            - send(buffer + bytes_sent, total_size - bytes_sent)
+        }
+        similarly we use while loop to receive the messages.
+
+        we use a pointer to receive/send messages, and we change the buffer pointer in each iteration to send/receive the remaining bytes.
+
+- Endianness
+    (1) there are two types of endianness: big-endian and little-endian.
+    (2) big-endian is when the most significant (Left to right) byte is stored in the least significant address .
+    (3) little-endian is when the least significant byte is stored in the least significant address (Right to left).
+    (4) we use little-endian in our system.
+    (5) we use ntohs() and htons() functions to convert between network byte order and host byte order.

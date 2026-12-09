@@ -1,5 +1,6 @@
 #include "protocol.hpp"
 #include <arpa/inet.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -10,7 +11,8 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
-#include <queue>
+#include <deque>
+#include <functional>
 #include <sqlite3.h>
 #include <sstream>
 #include <string>
@@ -29,10 +31,25 @@ std::atomic<bool> g_running{true};
 int g_server_fd = -1;
 int g_ctrl_fd = -1;
 std::atomic<int> g_active_ctrl_fd{-1};
+std::atomic<uint64_t> g_next_conv_id{1};
+int g_hb_ms = 500;       // heartbeat interval
+// Large payloads are sent and received in chunks of this size, so we can see
+// that a transfer is progressing (a node receiving bytes is not dead).
+constexpr size_t kTransferChunk = 256 * 1024;
+// Test-only: cap the orchestrator's sending rate (KB/s) to imitate a slow
+// link such as Wi-Fi. 0 = unlimited. Set with DINF_DEBUG_SEND_RATE_KBPS.
+int g_debug_send_rate_kbps = 0;
+int g_hb_misses = 3;     // missed pongs before a node counts as dead
 
 void log_line(const std::string &msg) {
   std::lock_guard<std::mutex> lock(log_mutex);
   std::cout << msg << std::endl;
+}
+
+int64_t now_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
+      .count();
 }
 
 double now_unix_seconds() {
@@ -46,6 +63,8 @@ bool should_log_to_db(dinf::MsgType type) {
   case dinf::MsgType::HEARTBEAT_PONG:
   case dinf::MsgType::BANDWIDTH_PROBE:
   case dinf::MsgType::INFER_TASK:
+  case dinf::MsgType::REPLAY_TASK:
+  case dinf::MsgType::TASK_COMPLETE:
     return false;
   default:
     return true;
@@ -109,8 +128,29 @@ struct NodeConnection {
 
   std::mutex queue_mutex;
   std::condition_variable queue_cv;
-  std::queue<std::pair<dinf::MsgType, std::string>> send_queue;
+  std::deque<std::pair<dinf::MsgType, std::string>> send_queue;
   bool closed = false;
+
+  // Heartbeat state: when the last pong arrived, what it reported, and whether
+  // we have already declared this node lost.
+  std::atomic<int64_t> last_pong_ms{0};
+  // Transfer progress in each direction: any chunk moved counts as a sign of
+  // life, so a heartbeat stuck behind a large message is not a false alarm.
+  std::atomic<int64_t> last_send_progress_ms{0};
+  std::atomic<int64_t> last_recv_progress_ms{0};
+  std::mutex status_mutex;
+  std::string last_status = "{}";
+  std::atomic<bool> hb_lost{false};
+
+  // Latest evidence that the node is alive: a pong, or bytes moving either way.
+  int64_t last_alive_ms() const {
+#ifdef DINF_TEST_PONG_ONLY
+    return last_pong_ms.load(); // test build: the old pong-only rule
+#else
+    return std::max({last_pong_ms.load(), last_send_progress_ms.load(),
+                     last_recv_progress_ms.load()});
+#endif
+  }
 
   void enqueue(dinf::MsgType type, const std::string &payload) {
     {
@@ -118,7 +158,13 @@ struct NodeConnection {
       if (closed) {
         return;
       }
-      send_queue.emplace(type, payload);
+      // Heartbeats jump the queue: a ping stuck behind megabytes of weights
+      // would make a healthy node look dead.
+      if (type == dinf::MsgType::HEARTBEAT_PING) {
+        send_queue.emplace_front(type, payload);
+      } else {
+        send_queue.emplace_back(type, payload);
+      }
     }
     queue_cv.notify_one();
   }
@@ -132,8 +178,79 @@ struct NodeConnection {
   }
 };
 
+// Asynchronous event for the Python controller (no-op if none is connected).
+void notify_controller(dinf::MsgType type, const std::string &msg) {
+  std::lock_guard<std::mutex> lock(ctrl_send_mutex);
+  int ctrl_fd = g_active_ctrl_fd.load();
+  if (ctrl_fd != -1) {
+    dinf::send_message(ctrl_fd, type, msg);
+  }
+}
+
 std::mutex active_nodes_mutex;
 std::unordered_map<int, std::shared_ptr<NodeConnection>> active_nodes;
+
+// Same bytes on the wire as dinf::send_message, but the payload goes out in
+// chunks and `progress` is stamped after each one that the OS accepts.
+//
+// Only LARGE transfers count as progress. A small write (a ping, an ACK) is
+// accepted by the OS send buffer instantly even if the node is frozen, so it
+// proves nothing. A large transfer fills that buffer within a few MB, and from
+// then on a chunk is only accepted when the node actually reads.
+bool send_message_progress(int fd, dinf::MsgType type, const std::string &payload,
+                           std::atomic<int64_t> &progress) {
+  const bool counts = payload.size() >= kTransferChunk;
+  dinf::FrameHeader hdr{};
+  hdr.msg_type = static_cast<uint8_t>(type);
+  hdr.payload_len = htonl(static_cast<uint32_t>(payload.size()));
+  if (!dinf::send_all(fd, &hdr, sizeof(hdr))) {
+    return false;
+  }
+  size_t off = 0;
+  while (off < payload.size()) {
+    const size_t n = std::min(kTransferChunk, payload.size() - off);
+    if (!dinf::send_all(fd, payload.data() + off, n)) {
+      return false;
+    }
+    off += n;
+    if (counts) {
+      progress = now_ms();
+    }
+    if (g_debug_send_rate_kbps > 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(
+          n * 1000000ULL / (static_cast<uint64_t>(g_debug_send_rate_kbps) * 1024ULL)));
+    }
+  }
+  return true;
+}
+
+// Same as dinf::recv_message, but reads the payload in chunks and calls
+// `on_progress` whenever bytes arrive (not while waiting for a new message).
+bool recv_message_progress(int fd, dinf::MsgType &type, std::string &payload,
+                           const std::function<void()> &on_progress) {
+  dinf::FrameHeader hdr{};
+  if (!dinf::recv_all(fd, &hdr, sizeof(hdr))) {
+    return false;
+  }
+  on_progress();
+  type = static_cast<dinf::MsgType>(hdr.msg_type);
+  const uint32_t len = ntohl(hdr.payload_len);
+  if (len > 64 * 1024 * 1024) {
+    std::cerr << "Payload too large: " << len << " bytes\n";
+    return false;
+  }
+  payload.resize(len);
+  size_t off = 0;
+  while (off < len) {
+    const size_t n = std::min(kTransferChunk, static_cast<size_t>(len) - off);
+    if (!dinf::recv_all(fd, &payload[off], n)) {
+      return false;
+    }
+    off += n;
+    on_progress();
+  }
+  return true;
+}
 
 void sender_loop(std::shared_ptr<NodeConnection> conn) {
   while (true) {
@@ -146,15 +263,26 @@ void sender_loop(std::shared_ptr<NodeConnection> conn) {
         break;
       }
       item = std::move(conn->send_queue.front());
-      conn->send_queue.pop();
+      conn->send_queue.pop_front();
     }
 
-    if (dinf::send_message(conn->fd, item.first, item.second)) {
+    if (send_message_progress(conn->fd, item.first, item.second,
+                              conn->last_send_progress_ms)) {
       log_message_to_db(conn->db_node_id, "orch_to_node", item.first,
                         item.second);
     } else {
       log_line("[Node " + std::to_string(conn->db_node_id) +
-               "] Failed to send [" + dinf::msg_type_name(item.first) + "]");
+               "] Failed to send [" + dinf::msg_type_name(item.first) +
+               "]; closing the connection");
+      // Make the failure visible: the receiving thread's recv() fails too, so
+      // the node is removed and the controller is told, instead of the queue
+      // silently growing forever.
+      {
+        std::lock_guard<std::mutex> lock(conn->queue_mutex);
+        conn->closed = true;
+        conn->send_queue.clear();
+      }
+      shutdown(conn->fd, SHUT_RDWR);
       break;
     }
   }
@@ -291,7 +419,12 @@ void handle_node(int node_fd, int conn_id, std::string node_ip) {
   dinf::MsgType type;
   std::string msg;
 
-  while (dinf::recv_message(node_fd, type, msg)) {
+  auto on_recv_progress = [&conn]() {
+    if (conn) {
+      conn->last_recv_progress_ms = now_ms();
+    }
+  };
+  while (recv_message_progress(node_fd, type, msg, on_recv_progress)) {
     if (type == dinf::MsgType::HARDWARE_INFO && db_node_id == -1) {
       if (register_node_in_db(conn_id, node_ip, msg, db_node_id, session_id)) {
         conn = std::make_shared<NodeConnection>();
@@ -299,6 +432,7 @@ void handle_node(int node_fd, int conn_id, std::string node_ip) {
         conn->fd = node_fd;
         conn->ip = node_ip;
         conn->listen_port = extract_listen_port(msg);
+        conn->last_pong_ms = now_ms();
 
         {
           std::lock_guard<std::mutex> lock(active_nodes_mutex);
@@ -362,8 +496,16 @@ void handle_node(int node_fd, int conn_id, std::string node_ip) {
       if (ctrl_fd != -1) {
         dinf::send_message(ctrl_fd, fwd_type, tagged);
       }
-    } else if (type == dinf::MsgType::HEARTBEAT_PING && conn) {
-      conn->enqueue(dinf::MsgType::HEARTBEAT_PONG, "pong");
+    } else if (type == dinf::MsgType::HEARTBEAT_PONG && conn) {
+      conn->last_pong_ms = now_ms();
+      {
+        std::lock_guard<std::mutex> lock(conn->status_mutex);
+        conn->last_status = msg.empty() ? "{}" : msg;
+      }
+      if (conn->hb_lost.exchange(false)) {
+        log_line("[Heartbeat] Node " + std::to_string(db_node_id) +
+                 " is answering again");
+      }
     } else if (type == dinf::MsgType::RESOURCE_EXHAUSTED && conn) {
       conn->enqueue(dinf::MsgType::ACK,
                     "resource alert noted, pausing task dispatch");
@@ -375,16 +517,9 @@ void handle_node(int node_fd, int conn_id, std::string node_ip) {
       std::lock_guard<std::mutex> lock(active_nodes_mutex);
       active_nodes.erase(db_node_id);
     }
-    {
-      // Tell a waiting Python controller, so it fails fast instead of hanging.
-      std::lock_guard<std::mutex> lock(ctrl_send_mutex);
-      int ctrl_fd = g_active_ctrl_fd.load();
-      if (ctrl_fd != -1) {
-        dinf::send_message(ctrl_fd, dinf::MsgType::ERROR,
-                           "[node " + std::to_string(db_node_id) +
-                               "] disconnected");
-      }
-    }
+    // Tell a waiting Python controller, so it fails fast instead of hanging.
+    notify_controller(dinf::MsgType::NODE_ERROR,
+                      "[node " + std::to_string(db_node_id) + "] disconnected");
     conn->close_queue();
     if (sender_thread.joinable()) {
       sender_thread.join();
@@ -400,6 +535,76 @@ void handle_node(int node_fd, int conn_id, std::string node_ip) {
   }
 
   close(node_fd);
+}
+
+// Ping every node every g_hb_ms. A node that misses g_hb_misses pongs in a
+// row is declared lost (once) and the Python controller is told. Pongs carry
+// the node's status (per-conversation counters, progress, ACKs).
+void heartbeat_loop() {
+  while (g_running) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(g_hb_ms));
+    std::vector<std::shared_ptr<NodeConnection>> nodes;
+    {
+      std::lock_guard<std::mutex> lock(active_nodes_mutex);
+      for (const auto &[id, c] : active_nodes) {
+        nodes.push_back(c);
+      }
+    }
+    const int64_t now = now_ms();
+    for (const auto &c : nodes) {
+      c->enqueue(dinf::MsgType::HEARTBEAT_PING, "");
+      const int64_t silent = now - c->last_alive_ms();
+      if (silent > static_cast<int64_t>(g_hb_ms) * g_hb_misses + g_hb_ms / 2 &&
+          !c->hb_lost.exchange(true)) {
+        std::string msg = "[node " + std::to_string(c->db_node_id) +
+                          "] heartbeat lost (no pong and no transfer progress for " +
+                          std::to_string(silent) + " ms)";
+        log_line("[Heartbeat] " + msg);
+        notify_controller(dinf::MsgType::NODE_ERROR, msg);
+      }
+    }
+  }
+}
+
+// JSON snapshot of every connected node for the Python controller.
+std::string cluster_status_json() {
+  std::vector<std::shared_ptr<NodeConnection>> nodes;
+  {
+    std::lock_guard<std::mutex> lock(active_nodes_mutex);
+    for (const auto &[id, c] : active_nodes) {
+      nodes.push_back(c);
+    }
+  }
+  const int64_t now = now_ms();
+  std::ostringstream os;
+  os << "{\"hb_ms\":" << g_hb_ms << ",\"hb_misses\":" << g_hb_misses
+     << ",\"nodes\":[";
+  bool first = true;
+  for (const auto &c : nodes) {
+    const int64_t silent = now - c->last_alive_ms();
+    const int64_t since_pong = now - c->last_pong_ms.load();
+    const int64_t last_progress = std::max(c->last_send_progress_ms.load(),
+                                           c->last_recv_progress_ms.load());
+    const int64_t since_progress = last_progress > 0 ? now - last_progress : -1;
+    const bool alive = !c->hb_lost.load() &&
+                       silent <= static_cast<int64_t>(g_hb_ms) * g_hb_misses;
+    std::string status;
+    {
+      std::lock_guard<std::mutex> lock(c->status_mutex);
+      status = c->last_status;
+    }
+    if (!first) {
+      os << ",";
+    }
+    first = false;
+    os << "{\"id\":" << c->db_node_id << ",\"ip\":\"" << c->ip
+       << "\",\"port\":" << c->listen_port << ",\"alive\":"
+       << (alive ? "true" : "false") << ",\"ms_since_pong\":" << since_pong
+       << ",\"ms_since_progress\":" << since_progress
+       << ",\"status\":" << status << "}";
+  }
+  os << "]}";
+  return os.str();
 }
 
 void accept_loop() {
@@ -439,6 +644,24 @@ void handle_control_client(int ctrl_fd) {
   std::string raw_payload;
 
   while (g_running && dinf::recv_message(ctrl_fd, type, raw_payload)) {
+    if (type == dinf::MsgType::ALLOC_CONV_ID) {
+      uint64_t conv_id = g_next_conv_id.fetch_add(1);
+      std::string out(8, '\0');
+      for (int i = 0; i < 8; ++i) {
+        out[7 - i] = static_cast<char>((conv_id >> (i * 8)) & 0xFF);
+      }
+      std::lock_guard<std::mutex> lock(ctrl_send_mutex);
+      dinf::send_message(ctrl_fd, dinf::MsgType::ALLOC_CONV_ID, out);
+      continue;
+    }
+
+    if (type == dinf::MsgType::CLUSTER_STATUS) {
+      std::string status = cluster_status_json();
+      std::lock_guard<std::mutex> lock(ctrl_send_mutex);
+      dinf::send_message(ctrl_fd, dinf::MsgType::CLUSTER_STATUS, status);
+      continue;
+    }
+
     if (raw_payload.size() < 4) {
       std::lock_guard<std::mutex> lock(ctrl_send_mutex);
       dinf::send_message(ctrl_fd, dinf::MsgType::ERROR,
@@ -494,6 +717,16 @@ void control_accept_loop() {
 }
 
 int main() {
+  if (const char *hb = std::getenv("DINF_HB_MS")) {
+    g_hb_ms = std::max(50, std::atoi(hb));
+  }
+  if (const char *rate = std::getenv("DINF_DEBUG_SEND_RATE_KBPS")) {
+    g_debug_send_rate_kbps = std::max(0, std::atoi(rate));
+    if (g_debug_send_rate_kbps > 0) {
+      log_line("[Test] Sending rate capped at " + std::to_string(g_debug_send_rate_kbps) +
+               " KB/s");
+    }
+  }
   if (std::system("python3 \"../orchestrator/db_bridge.py\" init") != 0) {
     std::cerr << "Failed to initialize SQLite database\n";
     return 1;
@@ -571,6 +804,7 @@ int main() {
            "control)...");
   std::thread accept_thread(accept_loop);
   std::thread ctrl_thread(control_accept_loop);
+  std::thread hb_thread(heartbeat_loop);
 
   log_line("Commands:\n"
            "  nodes                     List active nodes\n"
@@ -638,6 +872,9 @@ int main() {
   }
   if (ctrl_thread.joinable()) {
     ctrl_thread.join();
+  }
+  if (hb_thread.joinable()) {
+    hb_thread.join();
   }
   sqlite3_close(g_db);
   return 0;

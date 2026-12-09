@@ -1,0 +1,12 @@
+
+
+__________------ORCHESTRATION----------__________
+
+- Orchestrtor is responsible for handling:
+    (1) accepting nodes to form connecion.
+    (2) logging messages to DB
+    (3) keeping track of progress of sending/receiveing messages
+    (4) Keeping the track of active nodes/ chains/ hardware capabilities of nodes. 
+    (5) check if nodes are offline/online using heartbeat mechanism
+    (6) sending messages to nodes/ its worker
+    (7)

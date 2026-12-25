@@ -16,6 +16,7 @@ If the previous node's log is unusable, it falls back to a full re-prefill.
 
 import argparse
 import struct
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -458,12 +459,32 @@ class Pipeline:
             print(f"[Cleanup] Could not confirm cache cleanup: {exc}")
 
 
+def read_chain(status: dict[str, Any]) -> tuple[list[int], list[int]]:
+    """The chain set in the orchestrator terminal, plus the live nodes left over as spares."""
+    alive = {
+        int(n["id"]) for n in status["nodes"]
+        if n["alive"] and n["status"].get("worker_ok", True)
+    }
+    chain = [int(nid) for nid in status.get("chain", [])]
+    if not chain:
+        raise RuntimeError(
+            f"No chain set (live nodes: {sorted(alive) or 'none'}). "
+            "In the orchestrator terminal type, for example: chain 1 2 3"
+        )
+    down = [nid for nid in chain if nid not in alive]
+    if down:
+        raise RuntimeError(
+            f"Chain {chain} includes nodes that are not live: {down} (live nodes: "
+            f"{sorted(alive) or 'none'}). Set a new chain in the orchestrator terminal."
+        )
+    return chain, sorted(alive - set(chain))
+
+
 def run_distributed_inference(
     prompt: str,
-    n_layers: int = 2,
+    n_layers: int = GPT2_SMALL_CONFIG["n_layer"],
     max_new_tokens: int = 3,
     conv_id: int | None = None,
-    stages: int | None = None,
     hang_ms: int = 3000,
     stall_s: float = 10.0,
     step_deadline_s: float = 120.0,
@@ -476,20 +497,11 @@ def run_distributed_inference(
 
     with OrchestratorClient() as client:
         status = client.cluster_status()
-        alive = sorted(
-            int(n["id"]) for n in status["nodes"]
-            if n["alive"] and n["status"].get("worker_ok", True)
-        )
-        if not alive:
-            raise RuntimeError("No live nodes connected to the orchestrator")
-        n_stages = stages or len(alive)
-        if n_stages > len(alive):
-            raise RuntimeError(f"{n_stages} stages requested but only {len(alive)} live nodes")
-        chain = alive[:n_stages]
-        spares = alive[n_stages:]
+        chain, spares = read_chain(status)
+        initial_chain = list(chain)
         print(f"[OrchWorker] Chain {chain}, spares {spares or 'none (a failure cannot be recovered)'}")
 
-        ranges = partition_layers(n_layers, n_stages)
+        ranges = partition_layers(n_layers, len(chain))
         insts = [build_node_instructions(s, e) for s, e in ranges]
         state_dict = load_state_dict()
 
@@ -511,26 +523,32 @@ def run_distributed_inference(
         print(f"\n=== Final Output ===\n{text}")
         if pipe.recoveries:
             print(f"(recovered from {pipe.recoveries} failure(s); final chain {pipe.chain})")
+        if pipe.chain != initial_chain:
+            print("The orchestrator still has the old chain. To keep the repaired one, type there:\n"
+                  f"  chain {' '.join(map(str, pipe.chain))}")
         return {"text": text, "tokens": pipe.tokens, "recoveries": pipe.recoveries, "chain": pipe.chain}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Orchestrator preprocessing, prediction and fault recovery.")
     parser.add_argument("--prompt", default="Hello AI", help="Input prompt text")
-    parser.add_argument("--layers", type=int, default=2, help="Number of GPT-2 layers to run")
-    parser.add_argument("--tokens", type=int, default=3, help="Number of tokens to generate")
-    parser.add_argument("--stages", type=int, default=None,
-                        help="Nodes in the chain (default: all live nodes). Extra live nodes are spares.")
+    parser.add_argument("--layers", type=int, default=GPT2_SMALL_CONFIG["n_layer"],
+                        help="Number of GPT-2 layers to run (default: all 12; fewer gives nonsense text)")
+    parser.add_argument("--tokens", type=int, default=20, help="Number of tokens to generate")
     parser.add_argument("--hang-ms", type=int, default=3000,
                         help="A busy node with no finished layer for this long counts as hung")
     parser.add_argument("--conv-id", type=int, default=None, help="Optional conversation ID (auto-assigned if omitted)")
     args = parser.parse_args()
 
-    run_distributed_inference(
-        prompt=args.prompt,
-        n_layers=args.layers,
-        max_new_tokens=args.tokens,
-        conv_id=args.conv_id,
-        stages=args.stages,
-        hang_ms=args.hang_ms,
-    )
+    try:
+        run_distributed_inference(
+            prompt=args.prompt,
+            n_layers=args.layers,
+            max_new_tokens=args.tokens,
+            conv_id=args.conv_id,
+            hang_ms=args.hang_ms,
+        )
+    except ConnectionRefusedError:
+        sys.exit("Error: no orchestrator on 127.0.0.1:8079. Start ./orchestrator first.")
+    except (RuntimeError, ValueError, FileNotFoundError) as exc:
+        sys.exit(f"Error: {exc}")

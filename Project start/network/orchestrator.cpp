@@ -317,7 +317,7 @@ bool register_node_in_db(int conn_id, const std::string &ip,
     out << hw_json;
   }
 
-  std::string cmd = "python3 \"../orchestrator/db_bridge.py\" register \"" +
+  std::string cmd = "\"" + dinf::find_python_bin() + "\" \"../orchestrator/db_bridge.py\" register \"" +
                     ip + "\" \"" + tmp_path + "\"";
   FILE *pipe = popen(cmd.c_str(), "r");
   if (!pipe) {
@@ -339,7 +339,7 @@ bool register_node_in_db(int conn_id, const std::string &ip,
 }
 
 void disconnect_node_in_db(int db_node_id, int session_id) {
-  std::string cmd = "python3 \"../orchestrator/db_bridge.py\" disconnect " +
+  std::string cmd = "\"" + dinf::find_python_bin() + "\" \"../orchestrator/db_bridge.py\" disconnect " +
                     std::to_string(db_node_id) + " " +
                     std::to_string(session_id);
   std::system(cmd.c_str());
@@ -364,47 +364,100 @@ bool send_json_to_node(int node_id, const std::string &json_payload,
   return true;
 }
 
-// Placeholder: will return the ordered list of node_ids forming the chain.
-// Algorithm to be implemented later.
-std::vector<int> decide_node_chain() {
-  // TODO: Implement chain selection algorithm using cluster.db hardware stats.
-  return {};
+// The chain the user built with the `chain` / `connect` commands: node IDs in
+// the order the activations travel. This is the *desired* chain only. The
+// Python driver reads it from CLUSTER_STATUS, loads the weights, and sends the
+// JOIN_PEER messages with the right generation when a run starts.
+std::mutex chain_mutex;
+std::vector<int> g_chain;
+
+std::string chain_to_string(const std::vector<int> &chain) {
+  std::string out;
+  for (size_t i = 0; i < chain.size(); ++i) {
+    out += (i ? " -> " : "") + std::to_string(chain[i]);
+  }
+  return out.empty() ? "(empty)" : out;
 }
 
-// Establish a TCP connection from sender_id -> listener_id by sending
-// listener's IP and listen_port to the sender via JOIN_PEER.
-bool connect_two_nodes(int sender_id, int listener_id) {
-  std::shared_ptr<NodeConnection> sender;
-  std::shared_ptr<NodeConnection> listener;
-  {
-    std::lock_guard<std::mutex> lock(active_nodes_mutex);
-    auto it_s = active_nodes.find(sender_id);
-    if (it_s == active_nodes.end()) {
-      log_line("connect_two_nodes failed: sender node_id not active");
+bool node_is_connected(int node_id) {
+  std::lock_guard<std::mutex> lock(active_nodes_mutex);
+  return active_nodes.count(node_id) > 0;
+}
+
+// Replace the whole chain. Changes nothing if any node is unknown or repeated.
+bool set_chain(const std::vector<int> &chain) {
+  for (size_t i = 0; i < chain.size(); ++i) {
+    if (!node_is_connected(chain[i])) {
+      log_line("Chain not changed: node " + std::to_string(chain[i]) +
+               " is not connected (see 'nodes').");
       return false;
     }
-    sender = it_s->second;
-
-    if (listener_id != 0) {
-      auto it_l = active_nodes.find(listener_id);
-      if (it_l == active_nodes.end()) {
-        log_line("connect_two_nodes failed: listener node_id not active");
-        return false;
-      }
-      listener = it_l->second;
+    if (std::find(chain.begin(), chain.begin() + i, chain[i]) !=
+        chain.begin() + i) {
+      log_line("Chain not changed: node " + std::to_string(chain[i]) +
+               " appears twice.");
+      return false;
     }
   }
-
-  std::string target =
-      (listener_id == 0)
-          ? "127.0.0.1 8080"
-          : (listener->ip + " " + std::to_string(listener->listen_port));
-  sender->enqueue(dinf::MsgType::JOIN_PEER, target);
-  log_line("Instructed Node " + std::to_string(sender_id) +
-           " to connect to " +
-           (listener_id == 0 ? "Orchestrator" : "Node " + std::to_string(listener_id)) +
-           " (" + target + ")");
+  {
+    std::lock_guard<std::mutex> lock(chain_mutex);
+    g_chain = chain;
+  }
+  log_line("Chain: " + chain_to_string(chain));
   return true;
+}
+
+// `connect a b`: grow the chain by one link, at its end (a is the last node)
+// or at its start (b is the first node). The first link starts a new chain.
+bool connect_two_nodes(int from, int to) {
+  std::vector<int> chain;
+  {
+    std::lock_guard<std::mutex> lock(chain_mutex);
+    chain = g_chain;
+  }
+  if (chain.empty()) {
+    chain = {from, to};
+  } else if (chain.back() == from) {
+    chain.push_back(to);
+  } else if (chain.front() == to) {
+    chain.insert(chain.begin(), from);
+  } else {
+    log_line("Chain not changed: " + std::to_string(from) + " -> " +
+             std::to_string(to) + " does not extend " + chain_to_string(chain) +
+             ". Use 'chain <id> <id> ...' to replace it.");
+    return false;
+  }
+  return set_chain(chain);
+}
+
+// Read node IDs separated by spaces. False if anything else is on the line.
+bool parse_node_ids(const std::string &text, std::vector<int> &ids) {
+  std::istringstream iss(text);
+  int id = 0;
+  while (iss >> id) {
+    ids.push_back(id);
+  }
+  return iss.eof() && !ids.empty();
+}
+
+void print_nodes() {
+  std::vector<int> chain;
+  {
+    std::lock_guard<std::mutex> lock(chain_mutex);
+    chain = g_chain;
+  }
+  std::lock_guard<std::mutex> lock(active_nodes_mutex);
+  if (active_nodes.empty()) {
+    log_line("No active nodes.");
+  }
+  for (const auto &[id, c] : active_nodes) {
+    auto pos = std::find(chain.begin(), chain.end(), id);
+    log_line("  node_id=" + std::to_string(id) + " -> " + c->ip + ":" +
+             std::to_string(c->listen_port) +
+             (pos == chain.end()
+                  ? "  (spare)"
+                  : "  (stage " + std::to_string(pos - chain.begin() + 1) + ")"));
+  }
 }
 
 void handle_node(int node_fd, int conn_id, std::string node_ip) {
@@ -578,7 +631,14 @@ std::string cluster_status_json() {
   const int64_t now = now_ms();
   std::ostringstream os;
   os << "{\"hb_ms\":" << g_hb_ms << ",\"hb_misses\":" << g_hb_misses
-     << ",\"nodes\":[";
+     << ",\"chain\":[";
+  {
+    std::lock_guard<std::mutex> lock(chain_mutex);
+    for (size_t i = 0; i < g_chain.size(); ++i) {
+      os << (i ? "," : "") << g_chain[i];
+    }
+  }
+  os << "],\"nodes\":[";
   bool first = true;
   for (const auto &c : nodes) {
     const int64_t silent = now - c->last_alive_ms();
@@ -727,7 +787,7 @@ int main() {
                " KB/s");
     }
   }
-  if (std::system("python3 \"../orchestrator/db_bridge.py\" init") != 0) {
+  if (std::system(("\"" + dinf::find_python_bin() + "\" \"../orchestrator/db_bridge.py\" init").c_str()) != 0) {
     std::cerr << "Failed to initialize SQLite database\n";
     return 1;
   }
@@ -808,8 +868,10 @@ int main() {
 
   log_line("Commands:\n"
            "  nodes                     List active nodes\n"
-           "  connect <id1> <id2>       Link node id1 -> node id2\n"
-           "  chain                     Build chain via decide_node_chain()\n"
+           "  chain <id> <id> ...       Set the chain, in this order\n"
+           "  connect <id1> <id2>       Add the link id1 -> id2 to the chain\n"
+           "  chain                     Show the chain\n"
+           "  chain clear               Empty the chain\n"
            "  ping <id>                 Send HEARTBEAT_PING to node\n"
            "  quit                      Shut down orchestrator");
 
@@ -818,31 +880,29 @@ int main() {
     if (line == "quit") {
       break;
     } else if (line == "nodes") {
-      std::lock_guard<std::mutex> lock(active_nodes_mutex);
-      if (active_nodes.empty()) {
-        log_line("No active nodes.");
-      } else {
-        for (const auto &[id, c] : active_nodes) {
-          log_line("  node_id=" + std::to_string(id) + " -> " + c->ip + ":" +
-                   std::to_string(c->listen_port));
-        }
-      }
+      print_nodes();
     } else if (line.rfind("connect ", 0) == 0) {
-      std::istringstream iss(line.substr(8));
-      int id1 = 0, id2 = 0;
-      if (iss >> id1 >> id2) {
-        connect_two_nodes(id1, id2);
+      std::vector<int> ids;
+      if (parse_node_ids(line.substr(8), ids) && ids.size() == 2) {
+        connect_two_nodes(ids[0], ids[1]);
       } else {
-        log_line("Usage: connect <sender_node_id> <listener_node_id>");
+        log_line("Usage: connect <from_id> <to_id>");
       }
     } else if (line == "chain") {
-      std::vector<int> chain = decide_node_chain();
-      if (chain.size() < 2) {
-        log_line("decide_node_chain() returned fewer than 2 nodes (stub).");
+      std::string text;
+      {
+        std::lock_guard<std::mutex> lock(chain_mutex);
+        text = chain_to_string(g_chain);
+      }
+      log_line("Chain: " + text);
+    } else if (line == "chain clear") {
+      set_chain({});
+    } else if (line.rfind("chain ", 0) == 0) {
+      std::vector<int> ids;
+      if (parse_node_ids(line.substr(6), ids)) {
+        set_chain(ids);
       } else {
-        for (size_t i = 0; i + 1 < chain.size(); ++i) {
-          connect_two_nodes(chain[i], chain[i + 1]);
-        }
+        log_line("Usage: chain <id> <id> ...   (or 'chain', 'chain clear')");
       }
     } else if (line.rfind("ping ", 0) == 0) {
       int id = 0;

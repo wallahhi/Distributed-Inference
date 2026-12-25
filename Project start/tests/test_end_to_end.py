@@ -1,0 +1,188 @@
+"""End-to-end test: real orchestrator, real nodes on localhost, random GPT-2 weights.
+
+    python tests/test_end_to_end.py    # after compiling, see README.md
+
+Checks that:
+  1. a run refuses to start until a chain is set,
+  2. bad `chain` / `connect` commands change nothing,
+  3. the chain runs in exactly the order typed, not in node-ID order,
+  4. the tokens match the same model run in one process,
+  5. killing a node mid-run brings in the spare and the tokens still match,
+  6. the next run refuses the chain that contains the dead node.
+
+It uses ports 8079, 8080, 8181-8184 and 9181-9184, so stop any running
+cluster first. No downloaded weights are needed. Node IDs are read from the
+orchestrator, so your existing cluster.db is fine (test nodes are added to it).
+"""
+
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+NETWORK = ROOT / "network"
+sys.path[:0] = [str(ROOT / "orchestrator"), str(ROOT / "node")]
+
+import torch  # noqa: E402
+
+import worker as driver  # noqa: E402  (orchestrator/worker.py)
+from controller import build_dummy_state_dict  # noqa: E402
+from instructions import GPT2_SMALL_CONFIG, build_node_instructions  # noqa: E402
+from operations import run_assigned_layers  # noqa: E402
+
+LAYERS = 6
+TOKENS = 6
+PROMPT = "Hello AI"
+
+
+class Proc:
+    """A child process whose output we can wait on and whose stdin we can type into."""
+
+    def __init__(self, args: list[str]) -> None:
+        env = {**os.environ, "DINF_PYTHON": sys.executable, "DINF_DEBUG_LAYER_DELAY_MS": "100"}
+        self.p = subprocess.Popen(args, cwd=NETWORK, env=env, text=True, bufsize=1,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.lines: queue.Queue[str] = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        for line in self.p.stdout:
+            self.lines.put(line.rstrip())
+
+    def type(self, text: str) -> None:
+        self.p.stdin.write(text + "\n")
+        self.p.stdin.flush()
+
+    def wait_for(self, pattern: str, timeout: float = 90.0) -> re.Match:
+        deadline = time.monotonic() + timeout
+        seen = []
+        while time.monotonic() < deadline:
+            try:
+                line = self.lines.get(timeout=0.2)
+            except queue.Empty:
+                if self.p.poll() is not None:
+                    break
+                continue
+            seen.append(line)
+            if m := re.search(pattern, line):
+                return m
+        raise AssertionError(f"never saw {pattern!r}; last output:\n" + "\n".join(seen[-15:]))
+
+
+def random_state_dict() -> dict[str, torch.Tensor]:
+    torch.manual_seed(0)
+    c = GPT2_SMALL_CONFIG
+    sd = build_dummy_state_dict(build_node_instructions(0, LAYERS - 1))
+    # Larger weights than the real initialisation, so that tokens vary.
+    sd = {k: v * 4 for k, v in sd.items()}
+    for i in range(LAYERS):
+        for ln in ("ln_1", "ln_2"):
+            sd[f"transformer.h.{i}.{ln}.weight"] = torch.ones(c["n_embd"])
+            sd[f"transformer.h.{i}.{ln}.bias"] = torch.zeros(c["n_embd"])
+    sd["transformer.wte.weight"] = torch.randn(c["vocab_size"], c["n_embd"]) * 0.08
+    sd["transformer.wpe.weight"] = torch.randn(c["n_positions"], c["n_embd"]) * 0.08
+    sd["transformer.ln_f.weight"] = torch.ones(c["n_embd"])
+    sd["transformer.ln_f.bias"] = torch.zeros(c["n_embd"])
+    return sd
+
+
+def single_process_tokens(sd: dict[str, torch.Tensor]) -> list[int]:
+    """Same model in one process, without a KV cache (recomputes every token)."""
+    inst = build_node_instructions(0, LAYERS - 1)
+    names = [w["name"] for step in inst["operations"] for w in step["weights"]]
+    weights = {i: {n: sd[f"transformer.h.{i}.{n}"] for n in names} for i in range(LAYERS)}
+    tokens = driver.tokenize(PROMPT)
+    for _ in range(TOKENS):
+        hidden = run_assigned_layers(driver.preprocess_embeddings(tokens, sd), weights, inst)
+        tokens.append(driver.predict_next_token(hidden, sd)[0])
+    return tokens
+
+
+def expect_error(text: str) -> None:
+    try:
+        driver.run_distributed_inference(PROMPT, n_layers=LAYERS, max_new_tokens=TOKENS)
+    except RuntimeError as exc:
+        assert text in str(exc), f"wrong error: {exc}"
+        return
+    raise AssertionError(f"the run should have failed with {text!r}")
+
+
+def main() -> None:
+    sd = random_state_dict()
+    driver.load_state_dict = lambda *_: sd
+    reference = single_process_tokens(sd)
+    assert len(set(reference[-TOKENS:])) > 1, "test model is degenerate"
+
+    procs: list[Proc] = []
+    try:
+        orch = Proc(["./orchestrator"])
+        procs.append(orch)
+        orch.wait_for("Orchestrator listening")
+        nodes: dict[int, Proc] = {}
+        for i in range(1, 5):
+            node = Proc(["./node", "--name", f"e2e-node{i}", "--port", str(8180 + i)])
+            procs.append(node)
+            nodes[int(orch.wait_for(r"node_id=(\d+)").group(1))] = node
+        a, b, c, spare = nodes
+        time.sleep(1.5)  # let every node answer a first heartbeat
+
+        expect_error("No chain set")
+        print("PASS: no run without a chain")
+
+        orch.type(f"chain {a} 999999")
+        orch.wait_for("not changed: node 999999 is not connected")
+        orch.type(f"chain {a} {b} {a}")
+        orch.wait_for("appears twice")
+        orch.type(f"chain {a} x")
+        orch.wait_for("Usage: chain")
+        orch.type("chain")
+        orch.wait_for(r"Chain: \(empty\)")
+        orch.type(f"connect {a} {b}")
+        orch.wait_for(f"Chain: {a} -> {b}$")
+        orch.type(f"connect {c} {a}")
+        orch.wait_for(f"Chain: {c} -> {a} -> {b}$")
+        orch.type(f"connect {a} {spare}")
+        orch.wait_for("does not extend")
+        print("PASS: bad commands rejected, connect builds the chain")
+
+        result = driver.run_distributed_inference(PROMPT, n_layers=LAYERS, max_new_tokens=TOKENS)
+        assert result["chain"] == [c, a, b], result["chain"]
+        assert result["tokens"] == reference
+        print("PASS: ran in the typed order, tokens match one process")
+
+        orch.type(f"chain {b} {c} {a}")
+        orch.wait_for(f"Chain: {b} -> {c} -> {a}$")
+        steps = 0
+
+        def kill_middle_node(_hidden: torch.Tensor) -> None:
+            nonlocal steps
+            steps += 1
+            if steps == 2:
+                nodes[c].p.kill()
+
+        result = driver.run_distributed_inference(
+            PROMPT, n_layers=LAYERS, max_new_tokens=TOKENS, on_step=kill_middle_node)
+        assert result["recoveries"] >= 1 and result["chain"] == [b, spare, a], result
+        assert result["tokens"] == reference
+        print("PASS: killed the middle node, spare took over, tokens match")
+
+        expect_error("not live")
+        print("PASS: a chain with a dead node is refused")
+    finally:
+        for proc in reversed(procs):
+            if proc.p.poll() is None:
+                try:
+                    proc.type("quit")
+                    proc.p.wait(timeout=10)
+                except (OSError, subprocess.TimeoutExpired):
+                    proc.p.kill()
+    print("\nAll checks passed.")
+
+
+if __name__ == "__main__":
+    main()

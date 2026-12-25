@@ -1,6 +1,7 @@
 #include "protocol.hpp"
 #include <arpa/inet.h>
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <atomic>
 #include <chrono>
@@ -103,19 +104,27 @@ void safe_print(const std::string &msg) {
   std::cout << msg << std::endl;
 }
 
-std::string find_python_bin() {
-  if (access("/opt/anaconda3/bin/python3", X_OK) == 0) {
-    return "/opt/anaconda3/bin/python3";
-  }
-  return "python3";
+// Characters that are safe inside the double-quoted shell argument below.
+bool is_safe_node_name(const std::string &name) {
+  return !name.empty() &&
+         std::all_of(name.begin(), name.end(), [](unsigned char c) {
+           return std::isalnum(c) || c == '-' || c == '_' || c == '.';
+         });
 }
 
-std::string collect_hardware_json() {
+// With `name` and `port` given, hardware_info.py uses its default limits and
+// asks nothing; otherwise it prompts in the terminal.
+std::string collect_hardware_json(const std::string &name, int port) {
   const std::string tmp_path =
       "/tmp/dinf_hw_profile_" + std::to_string(getpid()) + ".json";
-  const std::string cmd = find_python_bin() +
-                          " \"../node/hardware_info.py\" --out \"" + tmp_path +
-                          "\"";
+  std::string cmd = "\"" + dinf::find_python_bin() +
+                    "\" \"../node/hardware_info.py\" --out \"" + tmp_path + "\"";
+  if (!name.empty()) {
+    cmd += " --name \"" + name + "\"";
+  }
+  if (port > 0) {
+    cmd += " --port " + std::to_string(port);
+  }
 
   int rc = std::system(cmd.c_str());
   if (rc != 0) {
@@ -200,6 +209,7 @@ int connect_tcp(const std::string &ip, int port, bool quiet = false,
       errno = ETIMEDOUT;
     }
   }
+
   if (rc == -1) {
     if (!quiet) {
       perror(("connect " + ip + ":" + std::to_string(port)).c_str());
@@ -237,7 +247,7 @@ bool start_python_worker(int worker_port) {
     return false;
   }
   if (pid == 0) {
-    std::string py = find_python_bin();
+    std::string py = dinf::find_python_bin();
     std::string port_str = std::to_string(worker_port);
     execlp(py.c_str(), py.c_str(), "../node/worker.py", "--port",
            port_str.c_str(), nullptr);
@@ -852,15 +862,44 @@ void stop_worker() {
 }
 
 int main(int argc, char **argv) {
-  // Usage: ./node [orchestrator_ip] [orchestrator_port]
-  const std::string orch_ip = argc > 1 ? argv[1] : "127.0.0.1";
-  const int orch_port = argc > 2 ? std::atoi(argv[2]) : 8080;
+  std::string orch_ip = "127.0.0.1";
+  int orch_port = 8080;
+  std::string node_name;
+  int node_port = 0;
+  int positional = 0;
+  bool args_ok = true;
+  for (int i = 1; i < argc && args_ok; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--name" && i + 1 < argc) {
+      node_name = argv[++i];
+      args_ok = is_safe_node_name(node_name);
+    } else if (arg == "--port" && i + 1 < argc) {
+      node_port = std::atoi(argv[++i]);
+      // The PyTorch worker listens on this port + 1000.
+      args_ok = node_port >= 1024 && node_port <= 64535;
+    } else if (arg.rfind("-", 0) != 0 && positional == 0) {
+      orch_ip = arg;
+      ++positional;
+    } else if (arg.rfind("-", 0) != 0 && positional == 1) {
+      orch_port = std::atoi(arg.c_str());
+      ++positional;
+    } else {
+      args_ok = false;
+    }
+  }
+  if (!args_ok) {
+    std::cerr << "Usage: ./node [orchestrator_ip] [orchestrator_port] "
+                 "[--name <name>] [--port <1024-64535>]\n"
+                 "Names may use letters, digits, '-', '_' and '.'. With both "
+                 "--name and --port the node starts without asking anything.\n";
+    return 1;
+  }
   if (const char *ack_ms = std::getenv("DINF_ACK_TIMEOUT_MS")) {
     g_ack_timeout_ms = std::max(50, std::atoi(ack_ms));
   }
 
   // 1. Run Python hardware detector & user limit prompt
-  std::string hw_json = collect_hardware_json();
+  std::string hw_json = collect_hardware_json(node_name, node_port);
   if (hw_json.empty()) {
     std::cerr << "Failed to collect hardware info from hardware_info.py\n";
     return 1;

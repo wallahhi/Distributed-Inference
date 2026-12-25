@@ -2,9 +2,11 @@
 
 #include <arpa/inet.h>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #ifdef __APPLE__
 #include <sys/types.h>
@@ -274,6 +276,26 @@ inline bool recv_message(int fd, MsgType &type, std::string &payload) {
     return false;
   }
   return true;
+}
+
+// Which Python runs our helper scripts and the PyTorch worker: $DINF_PYTHON,
+// then the active virtualenv, then Anaconda's default path, then python3.
+inline std::string find_python_bin() {
+  if (const char *py = std::getenv("DINF_PYTHON")) {
+    if (*py) {
+      return py;
+    }
+  }
+  if (const char *venv = std::getenv("VIRTUAL_ENV")) {
+    const std::string py = std::string(venv) + "/bin/python3";
+    if (access(py.c_str(), X_OK) == 0) {
+      return py;
+    }
+  }
+  if (access("/opt/anaconda3/bin/python3", X_OK) == 0) {
+    return "/opt/anaconda3/bin/python3";
+  }
+  return "python3";
 }
 
 } // namespace dinf

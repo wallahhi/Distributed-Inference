@@ -115,7 +115,19 @@ def prompt_int(label: str, default: int, min_val: int, max_val: int) -> int:
         print(f"  Invalid value. Enter a number between {min_val} and {max_val}.")
 
 
-def prompt_user_limits(hw: dict) -> dict:
+def default_limits(hw: dict, node_name: str, listen_port: int) -> dict:
+    """Same defaults as the prompts (half of the machine), without asking."""
+    return {
+        **hw,
+        "node_name": node_name,
+        "listen_port": listen_port,
+        "allocated_cores": max(1, hw["total_cores"] // 2),
+        "allocated_ram_mb": max(256, hw["total_ram_mb"] // 2),
+        "allocated_vram_mb": hw["total_vram_mb"] // 2,
+    }
+
+
+def prompt_user_limits(hw: dict, node_name: str | None = None, listen_port: int | None = None) -> dict:
     print("\n=== Detected Hardware ===")
     print(f"  OS / Arch : {hw['os']} ({hw['arch']})")
     print(f"  Hostname  : {hw['hostname']}")
@@ -127,8 +139,10 @@ def prompt_user_limits(hw: dict) -> dict:
     print("=========================\n")
 
     print("Configure compute limits for this node (press Enter for defaults):")
-    node_name = input(f"Node name [default={hw['hostname']}]: ").strip() or hw["hostname"]
-    listen_port = prompt_int("Listen port for inference traffic", 8081, 1024, 65535)
+    if node_name is None:
+        node_name = input(f"Node name [default={hw['hostname']}]: ").strip() or hw["hostname"]
+    if listen_port is None:
+        listen_port = prompt_int("Listen port for inference traffic", 8081, 1024, 64535)
     allocated_cores = prompt_int(
         "CPU cores to allocate", max(1, hw["total_cores"] // 2), 1, hw["total_cores"]
     )
@@ -190,10 +204,15 @@ if __name__ == "__main__":
         "--out",
         help="Write hardware profile JSON to this file instead of sending over TCP.",
     )
+    parser.add_argument("--name", help="Node name (asked for if omitted)")
+    parser.add_argument("--port", type=int, help="Listen port (asked for if omitted)")
     args = parser.parse_args()
 
     hw = detect_hardware()
-    profile = prompt_user_limits(hw)
+    if args.name is not None and args.port is not None:
+        profile = default_limits(hw, args.name, args.port)
+    else:
+        profile = prompt_user_limits(hw, args.name, args.port)
 
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:

@@ -1,0 +1,5 @@
+torch
+numpy
+tiktoken
+# Only needed once, for `extract_weights.py --from-hf`
+transformers

@@ -7,6 +7,9 @@ gpt-2/models/
 *.db-wal
 *.db-shm
 
+# Saved by `chain auto`
+measurements.json
+
 # Python
 __pycache__/
 *.pyc

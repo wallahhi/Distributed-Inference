@@ -20,7 +20,7 @@ enum class MsgType : uint8_t {
   DISCONNECT = 0x02,
   HEARTBEAT_PING = 0x03,
   HEARTBEAT_PONG = 0x04,
-  BANDWIDTH_PROBE = 0x05,
+  BANDWIDTH_PROBE = 0x05, // node -> node: any size; answered with an empty one
 
   // Node Registration & Limits (0x10 - 0x1F)
   HARDWARE_INFO = 0x10,
@@ -31,6 +31,9 @@ enum class MsgType : uint8_t {
   ASSIGN_CHAIN = 0x20,
   LOAD_WEIGHTS = 0x21,
   JOIN_PEER = 0x22,
+  BENCHMARK = 0x23,  // orch -> node: time one layer (JSON instructions); ACK carries JSON
+  PROBE_LINK = 0x24, // orch -> node: "ip port latency|full"; ACK carries JSON
+  SET_CHAIN = 0x25,  // Python -> orch: "2:6 1:4 3:2" (node:layers) or "2 1 3"
 
   // Inference Execution (0x30 - 0x3F)
   TASK_REQUEST = 0x30,
@@ -78,6 +81,12 @@ inline std::string msg_type_name(MsgType type) {
     return "LOAD_WEIGHTS";
   case MsgType::JOIN_PEER:
     return "JOIN_PEER";
+  case MsgType::BENCHMARK:
+    return "BENCHMARK";
+  case MsgType::PROBE_LINK:
+    return "PROBE_LINK";
+  case MsgType::SET_CHAIN:
+    return "SET_CHAIN";
   case MsgType::TASK_REQUEST:
     return "TASK_REQUEST";
   case MsgType::INFER_TASK:

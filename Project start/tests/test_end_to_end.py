@@ -3,6 +3,7 @@
     python tests/test_end_to_end.py    # after compiling, see README.md
 
 Checks that:
+  0. two nodes can't share a name,
   1. a run refuses to start until a chain is set,
   2. bad `chain` / `connect` commands change nothing,
   3. the chain runs in exactly the order typed, not in node-ID order,
@@ -10,7 +11,7 @@ Checks that:
   5. killing a node mid-run brings in the spare and the tokens still match,
   6. the next run refuses the chain that contains the dead node.
 
-It uses ports 8079, 8080, 8181-8184 and 9181-9184, so stop any running
+It uses ports 8079, 8080, 8181-8185 and 9181-9185, so stop any running
 cluster first. No downloaded weights are needed. Node IDs are read from the
 orchestrator, so your existing cluster.db is fine (test nodes are added to it).
 """
@@ -43,8 +44,8 @@ PROMPT = "Hello AI"
 class Proc:
     """A child process whose output we can wait on and whose stdin we can type into."""
 
-    def __init__(self, args: list[str]) -> None:
-        env = {**os.environ, "DINF_PYTHON": sys.executable, "DINF_DEBUG_LAYER_DELAY_MS": "100"}
+    def __init__(self, args: list[str], **extra_env: str) -> None:
+        env = {**os.environ, "DINF_PYTHON": sys.executable, "DINF_DEBUG_LAYER_DELAY_MS": "100", **extra_env}
         self.p = subprocess.Popen(args, cwd=NETWORK, env=env, text=True, bufsize=1,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.lines: queue.Queue[str] = queue.Queue()
@@ -72,6 +73,16 @@ class Proc:
             if m := re.search(pattern, line):
                 return m
         raise AssertionError(f"never saw {pattern!r}; last output:\n" + "\n".join(seen[-15:]))
+
+
+def stop_all(procs: list[Proc]) -> None:
+    for proc in reversed(procs):
+        if proc.p.poll() is None:
+            try:
+                proc.type("quit")
+                proc.p.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                proc.p.kill()
 
 
 def random_state_dict() -> dict[str, torch.Tensor]:
@@ -131,6 +142,12 @@ def main() -> None:
         a, b, c, spare = nodes
         time.sleep(1.5)  # let every node answer a first heartbeat
 
+        twin = Proc(["./node", "--name", "e2e-node1", "--port", "8185"])
+        procs.append(twin)
+        twin.wait_for("already connected; choose another --name")
+        twin.p.wait(timeout=20)
+        print("PASS: a second node with the same name is refused")
+
         expect_error("No chain set")
         print("PASS: no run without a chain")
 
@@ -174,13 +191,7 @@ def main() -> None:
         expect_error("not live")
         print("PASS: a chain with a dead node is refused")
     finally:
-        for proc in reversed(procs):
-            if proc.p.poll() is None:
-                try:
-                    proc.type("quit")
-                    proc.p.wait(timeout=10)
-                except (OSError, subprocess.TimeoutExpired):
-                    proc.p.kill()
+        stop_all(procs)
     print("\nAll checks passed.")
 
 

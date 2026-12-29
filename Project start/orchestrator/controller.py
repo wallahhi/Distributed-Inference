@@ -27,6 +27,9 @@ class MsgType(IntEnum):
     ASSIGN_CHAIN = 0x20
     LOAD_WEIGHTS = 0x21
     JOIN_PEER = 0x22
+    BENCHMARK = 0x23
+    PROBE_LINK = 0x24
+    SET_CHAIN = 0x25
     TASK_REQUEST = 0x30
     INFER_TASK = 0x31
     TASK_COMPLETE = 0x32
@@ -110,6 +113,7 @@ class OrchestratorClient:
     def __enter__(self) -> "OrchestratorClient":
         self.sock = socket.create_connection((self.host, self.port), timeout=30)
         self.sock.settimeout(self.wait_timeout)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return self
 
     def __exit__(self, *args: object) -> None:
@@ -172,8 +176,35 @@ class OrchestratorClient:
         self.sock.sendall(struct.pack(HEADER_FMT, int(MsgType.CLUSTER_STATUS), 0))
         reply_type, reply = self._read_reply()
         if reply_type != MsgType.CLUSTER_STATUS:
-            raise RuntimeError(f"Unexpected reply to CLUSTER_STATUS: {reply_type.name}")
+            raise RuntimeError(reply.decode("utf-8", errors="replace") if reply_type == MsgType.ERROR
+                               else f"Unexpected reply to CLUSTER_STATUS: {reply_type.name}")
         return json.loads(reply.decode("utf-8"))
+
+    def set_chain(self, text: str) -> None:
+        """Same as typing `chain <text>` in the orchestrator terminal."""
+        assert self.sock is not None
+        payload = text.encode("utf-8")
+        self.sock.sendall(struct.pack(HEADER_FMT, int(MsgType.SET_CHAIN), len(payload)) + payload)
+        reply_type, reply = self._read_reply()
+        if reply_type != MsgType.ACK:
+            raise RuntimeError(reply.decode("utf-8", errors="replace"))
+
+    def ask_node(self, node_id: int, payload: bytes, msg_type: MsgType, timeout: float) -> dict[str, Any]:
+        """Send one command to a node and return the JSON in its ACK. Raises NodeError if it fails."""
+        rtype, rmsg = self._send_command(node_id, msg_type, payload)
+        if rtype != MsgType.ACK:
+            raise NodeError(f"[node {node_id}] {rmsg}")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for events in (self.node_acks, self.node_errors):
+                mine = next((e for e in events if node_id_of(e) == node_id), None)
+                if mine is not None:
+                    events.remove(mine)
+                    if events is self.node_errors:
+                        raise NodeError(mine)
+                    return json.loads(_NODE_TAG.sub("", mine))
+            self.poll(0.1)
+        raise NodeError(f"[node {node_id}] no answer to {msg_type.name} within {timeout:.0f}s")
 
     def poll(self, timeout: float) -> None:
         """Wait up to `timeout` seconds for one incoming event and stash it."""
@@ -207,7 +238,10 @@ class OrchestratorClient:
         ignore_error: Callable[[str], bool] | None = None,
     ) -> None:
         """Wait for a number of ACKs from each node; raise NodeError on any error
-        except those `ignore_error` says are leftovers from an earlier failure."""
+        except those `ignore_error` says are leftovers from an earlier failure.
+
+        `timeout` is the longest wait for the *next* ACK, not for all of them:
+        sending a model over slow Wi-Fi can take minutes and still be fine."""
         remaining = {nid: n for nid, n in expected.items() if n > 0}
         deadline = time.monotonic() + timeout
         while remaining:
@@ -219,6 +253,7 @@ class OrchestratorClient:
                 raise NodeError(err)
             while self.node_acks:
                 nid = node_id_of(self.node_acks.pop(0))
+                deadline = time.monotonic() + timeout
                 if nid in remaining:
                     remaining[nid] -= 1
                     if remaining[nid] == 0:

@@ -1,6 +1,7 @@
 """Execution blueprint for a standard GPT-2 Small (124M) Transformer layer."""
 
 import json
+import math
 from typing import Any
 
 GPT2_SMALL_CONFIG: dict[str, Any] = {
@@ -163,6 +164,23 @@ def partition_layers(n_layers: int, num_nodes: int) -> list[tuple[int, int]]:
         ranges.append((cur, cur + count - 1))
         cur += count
     return ranges
+
+
+def ranges_from_counts(counts: list[int]) -> list[tuple[int, int]]:
+    """Layers per node -> inclusive (start, end) ranges, e.g. [6, 4, 2] -> (0,5) (6,9) (10,11)."""
+    ranges: list[tuple[int, int]] = []
+    cur = 0
+    for count in counts:
+        ranges.append((cur, cur + count - 1))
+        cur += count
+    return ranges
+
+
+def layer_bytes(cfg: dict[str, Any] = GPT2_SMALL_CONFIG) -> int:
+    """Memory one layer needs: float32 weights + a full-length KV cache for one conversation."""
+    weights = sum(math.prod(w["shape"]) for step in single_layer_ops(cfg) for w in step["weights"])
+    kv = 2 * cfg["n_embd"] * cfg["n_positions"]
+    return 4 * (weights + kv)
 
 
 def build_node_instructions(

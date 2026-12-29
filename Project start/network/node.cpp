@@ -55,6 +55,10 @@ std::atomic<uint32_t> g_generation{0};
 std::atomic<uint64_t> g_progress{0};
 std::atomic<uint64_t> g_stale_rejected{0};
 int g_ack_timeout_ms = 1000;
+int g_next_hop_port = 0; // under peer_mutex
+// Test-only: extra one-way delay to peers, by their port, to imitate a slow
+// link. Set with DINF_DEBUG_LINK_DELAY="8182=20,8183=5" (milliseconds).
+std::unordered_map<int, int> g_debug_link_delay_ms;
 
 // ---- Per-conversation state ------------------------------------------------
 struct ConvState {
@@ -91,6 +95,13 @@ struct WorkItem {
 };
 std::deque<WorkItem> g_work; // under queue_mutex
 
+void debug_link_delay(int port, int trips = 1) {
+  auto it = g_debug_link_delay_ms.find(port);
+  if (it != g_debug_link_delay_ms.end()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(it->second * trips));
+  }
+}
+
 bool send_to_orch(dinf::MsgType type, const std::string &payload) {
   std::lock_guard<std::mutex> lock(orch_send_mutex);
   if (g_orch_fd == -1) {
@@ -113,8 +124,8 @@ bool is_safe_node_name(const std::string &name) {
 }
 
 // With `name` and `port` given, hardware_info.py uses its default limits and
-// asks nothing; otherwise it prompts in the terminal.
-std::string collect_hardware_json(const std::string &name, int port) {
+// asks nothing; otherwise it prompts in the terminal. `ram_mb` 0 = default.
+std::string collect_hardware_json(const std::string &name, int port, int ram_mb) {
   const std::string tmp_path =
       "/tmp/dinf_hw_profile_" + std::to_string(getpid()) + ".json";
   std::string cmd = "\"" + dinf::find_python_bin() +
@@ -124,6 +135,9 @@ std::string collect_hardware_json(const std::string &name, int port) {
   }
   if (port > 0) {
     cmd += " --port " + std::to_string(port);
+  }
+  if (ram_mb > 0) {
+    cmd += " --ram " + std::to_string(ram_mb);
   }
 
   int rc = std::system(cmd.c_str());
@@ -367,6 +381,7 @@ void enqueue_work(WorkItem item) {
 void forward_to_next(uint64_t conv_id, uint32_t start_pos, uint32_t end,
                      const std::string &out) {
   std::lock_guard<std::mutex> lock(peer_mutex);
+  debug_link_delay(g_next_hop_port);
   if (g_next_hop_fd == -1) {
     safe_print("[Infer] No next hop assigned and not marked as last node");
     send_to_orch(dinf::MsgType::ERROR,
@@ -531,7 +546,11 @@ void ack_monitor_loop() {
         auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
                        now - pa.sent)
                        .count();
-        if (age < g_ack_timeout_ms) {
+        // Large activations need time to arrive: allow for a 1 MB/s link, or a
+        // long prompt over slow Wi-Fi would look like a broken connection.
+        const auto allowed =
+            g_ack_timeout_ms + static_cast<int64_t>(pa.payload.size() / 1000);
+        if (age < allowed) {
           continue;
         }
         if (pa.attempts < 2 && g_next_hop_fd != -1) {
@@ -603,8 +622,9 @@ void next_hop_reader(int fd) {
 // Point this node at a new next hop (or the orchestrator). The old socket is
 // only shut down here; its reader thread closes it (under peer_mutex), so an
 // fd number is never shut down after the OS has reused it for a new socket.
-void replace_next_hop(int new_fd, bool is_last) {
+void replace_next_hop(int new_fd, bool is_last, int port = 0) {
   std::lock_guard<std::mutex> lock(peer_mutex);
+  g_next_hop_port = port;
   if (g_next_hop_fd != -1) {
     shutdown(g_next_hop_fd, SHUT_RDWR);
   }
@@ -687,6 +707,10 @@ void handle_peer_client(int peer_fd, std::string peer_ip) {
   dinf::MsgType type;
   std::string payload;
   while (dinf::recv_message(peer_fd, type, payload)) {
+    if (type == dinf::MsgType::BANDWIDTH_PROBE) {
+      dinf::send_message(peer_fd, dinf::MsgType::BANDWIDTH_PROBE, "");
+      continue;
+    }
     if (type != dinf::MsgType::INFER_TASK && type != dinf::MsgType::REPLAY_TASK) {
       continue;
     }
@@ -801,12 +825,89 @@ void handle_join_peer(const std::string &payload) {
   }
   set_send_timeout(new_fd, 2000);
   g_generation = gen;
-  replace_next_hop(new_fd, false);
+  replace_next_hop(new_fd, false, next_port);
   safe_print("[Chain] Next node " + first + ":" + std::to_string(next_port) +
              ", generation " + std::to_string(gen));
   send_to_orch(dinf::MsgType::ACK, "connected to peer " + first + ":" +
                                        std::to_string(next_port) + " (generation " +
                                        std::to_string(gen) + ")");
+}
+
+// One probe message and its (empty) answer. Returns the round trip in ms, or -1.
+double probe_round_trip(int fd, int port, const std::string &data) {
+  const auto start = std::chrono::steady_clock::now();
+  debug_link_delay(port, 2);
+  dinf::MsgType type;
+  std::string reply;
+  if (!dinf::send_message(fd, dinf::MsgType::BANDWIDTH_PROBE, data) ||
+      !dinf::recv_message(fd, type, reply) ||
+      type != dinf::MsgType::BANDWIDTH_PROBE) {
+    return -1;
+  }
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+// PROBE_LINK "<ip> <port> latency|full": measure the link to another node over
+// a connection of its own. Latency is half the median of 20 small round trips
+// (only our clock is used, so clocks need not agree). "full" also times a large
+// transfer for bandwidth. Runs on its own thread: it must not delay heartbeats.
+void probe_link(std::string payload) {
+  std::istringstream iss(payload);
+  std::string ip, mode;
+  int port = 0;
+  if (!(iss >> ip >> port >> mode)) {
+    send_to_orch(dinf::MsgType::ERROR, "bad PROBE_LINK payload");
+    return;
+  }
+  const std::string where = ip + ":" + std::to_string(port);
+  const int fd = connect_tcp(ip, port, true);
+  if (fd == -1) {
+    send_to_orch(dinf::MsgType::ERROR, "probe cannot reach " + where);
+    return;
+  }
+  set_send_timeout(fd, 10000);
+  timeval tv{20, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+  std::vector<double> trips;
+  bool ok = true;
+  for (int i = 0; i < 21 && ok; ++i) {
+    const double ms = probe_round_trip(fd, port, "x");
+    ok = ms >= 0;
+    if (i > 0) { // the first one also pays for the peer starting its thread
+      trips.push_back(ms);
+    }
+  }
+  double rtt = 0;
+  double mbps = 0;
+  if (ok) {
+    std::sort(trips.begin(), trips.end());
+    rtt = trips[trips.size() / 2];
+  }
+  if (ok && mode == "full") {
+    // 1 MB first: it warms TCP up, and is enough by itself on a slow link.
+    for (size_t bytes : {size_t{1} << 20, size_t{8} << 20}) {
+      const double ms = probe_round_trip(fd, port, std::string(bytes, 'x'));
+      ok = ms >= 0;
+      if (!ok) {
+        break;
+      }
+      mbps = static_cast<double>(bytes) * 8 / (std::max(ms - rtt, 0.01) * 1000);
+      if (ms > 1000) {
+        break;
+      }
+    }
+  }
+  close(fd);
+  if (!ok) {
+    send_to_orch(dinf::MsgType::ERROR, "probe to " + where + " failed");
+    return;
+  }
+  std::ostringstream os;
+  os << "{\"latency_ms\":" << rtt / 2 << ",\"mbps\":" << mbps << "}";
+  send_to_orch(dinf::MsgType::ACK, os.str());
 }
 
 // Never blocks on computation, so heartbeats are always answered promptly.
@@ -829,11 +930,17 @@ void orch_receiver_loop(int orch_fd) {
       safe_print("Orchestrator [" + dinf::msg_type_name(type) + "]: " + payload);
     }
 
+    if (type == dinf::MsgType::DISCONNECT) {
+      break; // the orchestrator refused us; the reason was printed above
+    }
     if (type == dinf::MsgType::JOIN_PEER) {
       handle_join_peer(payload);
     } else if (type == dinf::MsgType::REPLAY_FROM_LOG) {
       handle_replay_from_log(payload);
-    } else if (type == dinf::MsgType::ASSIGN_CHAIN ||
+    } else if (type == dinf::MsgType::PROBE_LINK) {
+      std::thread(probe_link, payload).detach();
+    } else if (type == dinf::MsgType::BENCHMARK ||
+               type == dinf::MsgType::ASSIGN_CHAIN ||
                type == dinf::MsgType::LOAD_WEIGHTS ||
                type == dinf::MsgType::CLEAR_CACHE ||
                type == dinf::MsgType::INFER_TASK ||
@@ -866,6 +973,7 @@ int main(int argc, char **argv) {
   int orch_port = 8080;
   std::string node_name;
   int node_port = 0;
+  int ram_mb = 0;
   int positional = 0;
   bool args_ok = true;
   for (int i = 1; i < argc && args_ok; ++i) {
@@ -877,6 +985,9 @@ int main(int argc, char **argv) {
       node_port = std::atoi(argv[++i]);
       // The PyTorch worker listens on this port + 1000.
       args_ok = node_port >= 1024 && node_port <= 64535;
+    } else if (arg == "--ram" && i + 1 < argc) {
+      ram_mb = std::atoi(argv[++i]);
+      args_ok = ram_mb >= 128;
     } else if (arg.rfind("-", 0) != 0 && positional == 0) {
       orch_ip = arg;
       ++positional;
@@ -889,7 +1000,7 @@ int main(int argc, char **argv) {
   }
   if (!args_ok) {
     std::cerr << "Usage: ./node [orchestrator_ip] [orchestrator_port] "
-                 "[--name <name>] [--port <1024-64535>]\n"
+                 "[--name <name>] [--port <1024-64535>] [--ram <MB>]\n"
                  "Names may use letters, digits, '-', '_' and '.'. With both "
                  "--name and --port the node starts without asking anything.\n";
     return 1;
@@ -898,8 +1009,18 @@ int main(int argc, char **argv) {
     g_ack_timeout_ms = std::max(50, std::atoi(ack_ms));
   }
 
+  if (const char *delays = std::getenv("DINF_DEBUG_LINK_DELAY")) {
+    std::istringstream iss(delays);
+    int port = 0, ms = 0;
+    char eq = 0, comma = 0;
+    while (iss >> port >> eq >> ms) {
+      g_debug_link_delay_ms[port] = ms;
+      iss >> comma;
+    }
+  }
+
   // 1. Run Python hardware detector & user limit prompt
-  std::string hw_json = collect_hardware_json(node_name, node_port);
+  std::string hw_json = collect_hardware_json(node_name, node_port, ram_mb);
   if (hw_json.empty()) {
     std::cerr << "Failed to collect hardware info from hardware_info.py\n";
     return 1;
@@ -935,6 +1056,10 @@ int main(int argc, char **argv) {
   safe_print("\nConnected to orchestrator at " + orch_ip + ":" +
              std::to_string(orch_port));
   g_orch_fd = orch_fd;
+  // Pings arrive every 500 ms. After 15 s of silence the orchestrator is gone
+  // even if TCP hasn't noticed (Wi-Fi off, computer asleep), so recv() gives up.
+  timeval silence{15, 0};
+  setsockopt(orch_fd, SOL_SOCKET, SO_RCVTIMEO, &silence, sizeof(silence));
 
   // 5. Send hardware profile
   if (!send_to_orch(dinf::MsgType::HARDWARE_INFO, hw_json)) {

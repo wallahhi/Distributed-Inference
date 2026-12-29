@@ -15,6 +15,7 @@ If the previous node's log is unusable, it falls back to a full re-prefill.
 """
 
 import argparse
+import statistics
 import struct
 import sys
 import time
@@ -35,7 +36,15 @@ from controller import (
     send_weights_for_node,
     unpack_activation_tensor,
 )
-from instructions import GPT2_SMALL_CONFIG, build_node_instructions, partition_layers
+from instructions import (
+    GPT2_SMALL_CONFIG,
+    build_node_instructions,
+    partition_layers,
+    ranges_from_counts,
+)
+from measure import gpt2_request
+from measure import load as load_measurements
+from planner import ORCH, best_spare
 
 
 DEFAULT_SD_PATH = Path(__file__).resolve().parent / "gpt2_124M_state_dict.pt"
@@ -133,6 +142,7 @@ class Pipeline:
         # Stages replaced during recovery whose KV cache still has to be rebuilt.
         # Kept across attempts, because recovery itself can be interrupted.
         self.needs_rebuild: set[int] = set()
+        self.token_ms: list[float] = []  # time of each decode step that had no failure
 
     # ---- setup ---------------------------------------------------------------
     def _nodes(self) -> dict[int, dict[str, Any]]:
@@ -306,14 +316,19 @@ class Pipeline:
             self.client.poll(0.05)
 
     # ---- recovery ------------------------------------------------------------
-    def _pick_spare(self, nodes: dict[int, dict[str, Any]]) -> int | None:
-        for nid in sorted(nodes):
-            n = nodes[nid]
-            if nid in self.chain or nid in self.banned:
-                continue
-            if n["alive"] and n["status"].get("worker_ok", True):
-                return nid
-        return None
+    def _pick_spare(self, nodes: dict[int, dict[str, Any]], stage: int) -> int | None:
+        """The spare that makes this stage fastest (measured by `chain auto`) and can hold it.
+        Without measurements: the lowest ID."""
+        free = [
+            nid for nid, n in nodes.items()
+            if nid not in self.chain and nid not in self.banned
+            and n["alive"] and n["status"].get("worker_ok", True)
+        ]
+        measured, links, _ = load_measurements(nodes)
+        inst = self.insts[stage]
+        n_layers = int(inst["layer_end"]) - int(inst["layer_start"]) + 1
+        ends = [ORCH, *self.chain, ORCH]
+        return best_spare(free, n_layers, ends[stage], ends[stage + 2], measured, links, gpt2_request())
 
     def recover(self, f: Failure, committed: int) -> int:
         """Repair the chain; return how many tokens every stage now holds in its cache."""
@@ -350,9 +365,9 @@ class Pipeline:
             old = self.chain[s]
             self.banned.add(old)
             self.needs_rebuild.add(s)
-            spare = self._pick_spare(nodes)
+            spare = self._pick_spare(nodes, s)
             if spare is None:
-                raise RuntimeError(f"No spare node to replace stage {s + 1} (node {old}). "
+                raise RuntimeError(f"No spare node with enough memory to replace stage {s + 1} (node {old}). "
                                    "Start another node and run again.")
             self.chain[s] = spare
             inst = self.insts[s]
@@ -417,7 +432,10 @@ class Pipeline:
             start = committed
             new_tokens = self.tokens[committed:]
             try:
+                t0 = time.monotonic()
                 hidden = self.run_step(start, new_tokens)
+                if len(new_tokens) == 1:
+                    self.token_ms.append((time.monotonic() - t0) * 1000)
             except StepFailure as exc:
                 failure = exc.failure
                 while True:
@@ -469,7 +487,7 @@ def read_chain(status: dict[str, Any]) -> tuple[list[int], list[int]]:
     if not chain:
         raise RuntimeError(
             f"No chain set (live nodes: {sorted(alive) or 'none'}). "
-            "In the orchestrator terminal type, for example: chain 1 2 3"
+            "In the orchestrator terminal type: chain auto   (or choose it yourself: chain 1 2 3)"
         )
     down = [nid for nid in chain if nid not in alive]
     if down:
@@ -501,7 +519,11 @@ def run_distributed_inference(
         initial_chain = list(chain)
         print(f"[OrchWorker] Chain {chain}, spares {spares or 'none (a failure cannot be recovered)'}")
 
-        ranges = partition_layers(n_layers, len(chain))
+        counts = [int(k) for k in status.get("chain_layers", [])]
+        if counts and sum(counts) != n_layers:
+            raise RuntimeError(f"The chain splits {sum(counts)} layers but this run uses {n_layers}. "
+                               f"Type 'chain {' '.join(map(str, chain))}' for an even split.")
+        ranges = ranges_from_counts(counts) if counts else partition_layers(n_layers, len(chain))
         insts = [build_node_instructions(s, e) for s, e in ranges]
         state_dict = load_state_dict()
 
@@ -521,12 +543,20 @@ def run_distributed_inference(
         text = pipe.generate(prompt, max_new_tokens, on_step=on_step)
         pipe.cleanup()
         print(f"\n=== Final Output ===\n{text}")
+        if pipe.token_ms:
+            real = statistics.median(pipe.token_ms)
+            print(f"\nSpeed: {real:.1f} ms per token ({1000 / real:.1f} tokens/s)", end="")
+            plan = load_measurements({int(n["id"]): n for n in status["nodes"]})[2]
+            if plan and plan["chain"] == initial_chain == pipe.chain and plan["layers"] == counts:
+                print(f", predicted {plan['token_ms']:.1f} ms", end="")
+            print()
         if pipe.recoveries:
             print(f"(recovered from {pipe.recoveries} failure(s); final chain {pipe.chain})")
         if pipe.chain != initial_chain:
             print("The orchestrator still has the old chain. To keep the repaired one, type there:\n"
-                  f"  chain {' '.join(map(str, pipe.chain))}")
-        return {"text": text, "tokens": pipe.tokens, "recoveries": pipe.recoveries, "chain": pipe.chain}
+                  "  chain " + " ".join(f"{nid}:{e - s + 1}" for nid, (s, e) in zip(pipe.chain, ranges)))
+        return {"text": text, "tokens": pipe.tokens, "recoveries": pipe.recoveries,
+                "chain": pipe.chain, "token_ms": pipe.token_ms}
 
 
 if __name__ == "__main__":
@@ -550,5 +580,5 @@ if __name__ == "__main__":
         )
     except ConnectionRefusedError:
         sys.exit("Error: no orchestrator on 127.0.0.1:8079. Start ./orchestrator first.")
-    except (RuntimeError, ValueError, FileNotFoundError) as exc:
+    except (RuntimeError, ValueError, OSError) as exc:
         sys.exit(f"Error: {exc}")

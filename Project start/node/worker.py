@@ -12,13 +12,14 @@ from typing import Any, Tuple
 
 import torch
 
-from operations import get_device, run_assigned_layers
+from operations import get_device, run_assigned_layers, run_layer
 
 
 class MsgType(IntEnum):
     DISCONNECT = 0x02
     ASSIGN_CHAIN = 0x20
     LOAD_WEIGHTS = 0x21
+    BENCHMARK = 0x23
     INFER_TASK = 0x31
     TASK_COMPLETE = 0x32
     CLEAR_CACHE = 0x33
@@ -112,6 +113,68 @@ def truncate_cache(conv_cache: dict[int, dict[str, torch.Tensor]], length: int) 
             layer_cache["v"] = layer_cache["v"][:, :, :length]
 
 
+def benchmark_layer(
+    instructions: dict[str, Any], device: torch.device, prompt_tokens: int, max_layers: int = 4
+) -> dict[str, Any]:
+    """Time this node the way a real step uses it, with random weights.
+
+    A step costs stage_ms + layers * decode_ms, so steps with 1 layer and with
+    `max_layers` layers are timed, and the two numbers follow from the difference.
+      decode_ms:  one layer, one new token, `prompt_tokens` already in the KV cache
+      stage_ms:   fixed cost of a node: unpacking, waking up, GPU sync, packing
+      prefill_ms: one layer, a whole prompt of `prompt_tokens`
+    """
+    operations = instructions["operations"]
+    width = int(instructions["n_embd"])
+    # Every layer gets its own weights: reusing one set would keep it in the CPU
+    # cache and look faster than a real model.
+    weights = [
+        {w["name"]: torch.randn(w["shape"], device=device) * 0.02
+         for step in operations for w in step["weights"]}
+        for _ in range(max_layers)
+    ]
+
+    def timed_step(tokens: int, caches: list[dict[str, torch.Tensor]]) -> float:
+        packet = pack_activation_tensor(0, 0, 0, torch.randn(1, tokens, width))
+        time.sleep(0.01)  # a real node waits for the others between two steps
+        start = time.perf_counter()
+        x = unpack_activation_tensor(packet, device)[3]
+        for layer_weights, cache in zip(weights, caches):
+            x = run_layer(x, layer_weights, operations, cache)
+            if DEBUG_LAYER_DELAY_S > 0:
+                time.sleep(DEBUG_LAYER_DELAY_S)
+        pack_activation_tensor(0, 0, 0, x)  # copies to the CPU, so it waits for a GPU to finish
+        return (time.perf_counter() - start) * 1000
+
+    def median(values: list[float]) -> float:
+        return sorted(values)[len(values) // 2]
+
+    decode: dict[int, list[float]] = {1: [], max_layers: []}
+    prefill: dict[int, list[float]] = {1: [], max_layers: []}
+    for round_ in range(5):
+        for layers in decode:
+            caches: list[dict[str, torch.Tensor]] = [{} for _ in range(layers)]
+            first = timed_step(prompt_tokens, caches)
+            steps = [timed_step(1, caches) for _ in range(6)]
+            if round_ > 0:  # round 0 is warm-up
+                prefill[layers].append(first)
+                decode[layers] += steps
+
+    def per_layer(times: dict[int, list[float]]) -> float:
+        few, many = median(times[1]), median(times[max_layers])
+        # Noise can make the difference meaningless; the average is always sane.
+        slope = (many - few) / (max_layers - 1)
+        return slope if slope > 0 else many / max_layers
+
+    decode_ms = per_layer(decode)
+    return {
+        "device": device.type,
+        "decode_ms": decode_ms,
+        "stage_ms": max(0.0, median(decode[1]) - decode_ms),
+        "prefill_ms": per_layer(prefill),
+    }
+
+
 def serve_worker(port: int) -> None:
     device = get_device()
     instructions: dict[str, Any] | None = None
@@ -127,6 +190,7 @@ def serve_worker(port: int) -> None:
         print(f"[Worker] Listening on 127.0.0.1:{port} (device={device})", flush=True)
 
         conn, _ = srv.accept()
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         with conn:
             while True:
                 try:
@@ -149,6 +213,15 @@ def serve_worker(port: int) -> None:
                         send_message(conn, MsgType.ACK, reply)
                     except Exception as exc:
                         send_message(conn, MsgType.ERROR, str(exc).encode("utf-8"))
+
+                elif msg_type == MsgType.BENCHMARK:
+                    # Uses its own weights and caches: whatever is loaded stays as it is.
+                    try:
+                        req = json.loads(payload.decode("utf-8"))
+                        result = benchmark_layer(req["instructions"], device, int(req["prompt_tokens"]))
+                        send_message(conn, MsgType.ACK, json.dumps(result).encode("utf-8"))
+                    except Exception as exc:
+                        send_message(conn, MsgType.ERROR, f"benchmark failed: {exc}".encode("utf-8"))
 
                 elif msg_type == MsgType.LOAD_WEIGHTS:
                     try:

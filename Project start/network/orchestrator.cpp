@@ -11,6 +11,8 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <deque>
 #include <functional>
 #include <sqlite3.h>
@@ -124,6 +126,8 @@ struct NodeConnection {
   int db_node_id = -1;
   int fd = -1;
   std::string ip;
+  std::string name;
+  std::string our_ip; // this computer's address, as this node reaches it
   int listen_port = 0;
 
   std::mutex queue_mutex;
@@ -305,6 +309,47 @@ int extract_listen_port(const std::string &hw_json) {
   }
 }
 
+// Value of a string field in our own hardware JSON (names have no escapes).
+std::string extract_string(const std::string &json, const std::string &field) {
+  const std::string key = "\"" + field + "\":";
+  size_t start = json.find(key);
+  if (start == std::string::npos ||
+      (start = json.find('"', start + key.size())) == std::string::npos) {
+    return "";
+  }
+  const size_t end = json.find('"', start + 1);
+  return end == std::string::npos ? "" : json.substr(start + 1, end - start - 1);
+}
+
+// The address other nodes should use for this one. A node on the orchestrator's
+// own computer may have connected through 127.0.0.1, which on any other
+// computer means *that* computer. Once a node from another computer is here, we
+// know the address it reached us at, so we hand that out instead.
+// Call with active_nodes_mutex held.
+std::string reachable_ip_locked(const NodeConnection &node) {
+  if (node.ip.rfind("127.", 0) != 0) {
+    return node.ip;
+  }
+  for (const auto &[id, other] : active_nodes) {
+    if (other->ip.rfind("127.", 0) != 0) {
+      return other->our_ip;
+    }
+  }
+  return node.ip;
+}
+
+// A node with this name that is still answering. Two computers with the same
+// name would share one node ID, and the second would silently replace the first.
+bool name_in_use(const std::string &name) {
+  std::lock_guard<std::mutex> lock(active_nodes_mutex);
+  for (const auto &[id, c] : active_nodes) {
+    if (c->name == name && !c->hb_lost.load()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool register_node_in_db(int conn_id, const std::string &ip,
                          const std::string &hw_json, int &db_node_id,
                          int &session_id) {
@@ -364,17 +409,29 @@ bool send_json_to_node(int node_id, const std::string &json_payload,
   return true;
 }
 
-// The chain the user built with the `chain` / `connect` commands: node IDs in
-// the order the activations travel. This is the *desired* chain only. The
-// Python driver reads it from CLUSTER_STATUS, loads the weights, and sends the
-// JOIN_PEER messages with the right generation when a run starts.
+// The chain set with `chain`, `connect` or `chain auto`: nodes in the order the
+// activations travel. This is the *desired* chain only. The Python driver reads
+// it from CLUSTER_STATUS, loads the weights, and sends the JOIN_PEER messages
+// with the right generation when a run starts.
+struct Stage {
+  int node_id = 0;
+  int layers = 0; // 0 for every stage = split the model evenly
+};
 std::mutex chain_mutex;
-std::vector<int> g_chain;
+std::vector<Stage> g_chain;
 
-std::string chain_to_string(const std::vector<int> &chain) {
+std::vector<Stage> get_chain() {
+  std::lock_guard<std::mutex> lock(chain_mutex);
+  return g_chain;
+}
+
+std::string chain_to_string(const std::vector<Stage> &chain) {
   std::string out;
   for (size_t i = 0; i < chain.size(); ++i) {
-    out += (i ? " -> " : "") + std::to_string(chain[i]);
+    out += (i ? " -> " : "") + std::to_string(chain[i].node_id);
+    if (chain[i].layers > 0) {
+      out += " (" + std::to_string(chain[i].layers) + " layers)";
+    }
   }
   return out.empty() ? "(empty)" : out;
 }
@@ -384,19 +441,17 @@ bool node_is_connected(int node_id) {
   return active_nodes.count(node_id) > 0;
 }
 
-// Replace the whole chain. Changes nothing if any node is unknown or repeated.
-bool set_chain(const std::vector<int> &chain) {
+// Replace the whole chain. Returns "" or the reason why nothing was changed.
+std::string set_chain(const std::vector<Stage> &chain) {
   for (size_t i = 0; i < chain.size(); ++i) {
-    if (!node_is_connected(chain[i])) {
-      log_line("Chain not changed: node " + std::to_string(chain[i]) +
-               " is not connected (see 'nodes').");
-      return false;
+    const std::string id = std::to_string(chain[i].node_id);
+    if (!node_is_connected(chain[i].node_id)) {
+      return "Chain not changed: node " + id + " is not connected (see 'nodes').";
     }
-    if (std::find(chain.begin(), chain.begin() + i, chain[i]) !=
-        chain.begin() + i) {
-      log_line("Chain not changed: node " + std::to_string(chain[i]) +
-               " appears twice.");
-      return false;
+    for (size_t j = 0; j < i; ++j) {
+      if (chain[j].node_id == chain[i].node_id) {
+        return "Chain not changed: node " + id + " appears twice.";
+      }
     }
   }
   {
@@ -404,59 +459,90 @@ bool set_chain(const std::vector<int> &chain) {
     g_chain = chain;
   }
   log_line("Chain: " + chain_to_string(chain));
-  return true;
+  return "";
 }
 
 // `connect a b`: grow the chain by one link, at its end (a is the last node)
 // or at its start (b is the first node). The first link starts a new chain.
-bool connect_two_nodes(int from, int to) {
-  std::vector<int> chain;
-  {
-    std::lock_guard<std::mutex> lock(chain_mutex);
-    chain = g_chain;
+// Layer counts no longer fit a longer chain, so it goes back to an even split.
+std::string connect_two_nodes(int from, int to) {
+  std::vector<Stage> chain = get_chain();
+  for (Stage &s : chain) {
+    s.layers = 0;
   }
   if (chain.empty()) {
-    chain = {from, to};
-  } else if (chain.back() == from) {
-    chain.push_back(to);
-  } else if (chain.front() == to) {
-    chain.insert(chain.begin(), from);
+    chain = {{from, 0}, {to, 0}};
+  } else if (chain.back().node_id == from) {
+    chain.push_back({to, 0});
+  } else if (chain.front().node_id == to) {
+    chain.insert(chain.begin(), {from, 0});
   } else {
-    log_line("Chain not changed: " + std::to_string(from) + " -> " +
-             std::to_string(to) + " does not extend " + chain_to_string(chain) +
-             ". Use 'chain <id> <id> ...' to replace it.");
-    return false;
+    return "Chain not changed: " + std::to_string(from) + " -> " +
+           std::to_string(to) + " does not extend " + chain_to_string(chain) +
+           ". Use 'chain <id> <id> ...' to replace it.";
   }
   return set_chain(chain);
 }
 
-// Read node IDs separated by spaces. False if anything else is on the line.
-bool parse_node_ids(const std::string &text, std::vector<int> &ids) {
+// Read "2 1 3" (even split) or "2:6 1:4 3:2" (node:layers, for every node).
+bool parse_chain(const std::string &text, std::vector<Stage> &chain) {
   std::istringstream iss(text);
-  int id = 0;
-  while (iss >> id) {
-    ids.push_back(id);
+  std::string word;
+  while (iss >> word) {
+    std::istringstream item(word);
+    Stage s;
+    char colon = 0;
+    if (!(item >> s.node_id)) {
+      return false;
+    }
+    if (item >> colon && (colon != ':' || !(item >> s.layers) || s.layers < 1)) {
+      return false;
+    }
+    if (item >> colon) {
+      return false; // something left over, such as "2:6x"
+    }
+    chain.push_back(s);
+    if ((s.layers > 0) != (chain.front().layers > 0)) {
+      return false; // layer counts for some nodes only
+    }
   }
-  return iss.eof() && !ids.empty();
+  return !chain.empty();
+}
+
+// `chain auto [min_nodes]`: orchestrator/measure.py measures the nodes, plans
+// the fastest chain and sets it through the control port (SET_CHAIN).
+void run_chain_auto(const std::string &arg) {
+  std::istringstream iss(arg);
+  int min_nodes = 1;
+  std::string rest;
+  if ((!arg.empty() && !(iss >> min_nodes)) || iss >> rest || min_nodes < 1) {
+    log_line("Usage: chain auto [minimum number of nodes]");
+    return;
+  }
+  const std::string cmd = "\"" + dinf::find_python_bin() +
+                          "\" \"../orchestrator/measure.py\" --min-nodes " +
+                          std::to_string(min_nodes);
+  if (std::system(cmd.c_str()) != 0) {
+    log_line("Chain not changed: chain auto failed.");
+  }
 }
 
 void print_nodes() {
-  std::vector<int> chain;
-  {
-    std::lock_guard<std::mutex> lock(chain_mutex);
-    chain = g_chain;
-  }
+  const std::vector<Stage> chain = get_chain();
   std::lock_guard<std::mutex> lock(active_nodes_mutex);
   if (active_nodes.empty()) {
     log_line("No active nodes.");
   }
   for (const auto &[id, c] : active_nodes) {
-    auto pos = std::find(chain.begin(), chain.end(), id);
-    log_line("  node_id=" + std::to_string(id) + " -> " + c->ip + ":" +
-             std::to_string(c->listen_port) +
-             (pos == chain.end()
-                  ? "  (spare)"
-                  : "  (stage " + std::to_string(pos - chain.begin() + 1) + ")"));
+    std::string role = "  (spare)";
+    for (size_t i = 0; i < chain.size(); ++i) {
+      if (chain[i].node_id == id) {
+        role = "  (stage " + std::to_string(i + 1) + ")";
+      }
+    }
+    log_line("  node_id=" + std::to_string(id) + " (" + c->name + ") -> " +
+             reachable_ip_locked(*c) + ":" +
+             std::to_string(c->listen_port) + role);
   }
 }
 
@@ -479,11 +565,28 @@ void handle_node(int node_fd, int conn_id, std::string node_ip) {
   };
   while (recv_message_progress(node_fd, type, msg, on_recv_progress)) {
     if (type == dinf::MsgType::HARDWARE_INFO && db_node_id == -1) {
+      const std::string name = extract_string(msg, "node_name");
+      if (name_in_use(name)) {
+        log_line("[Conn " + std::to_string(conn_id) + "] Refused: a node named '" +
+                 name + "' is already connected");
+        dinf::send_message(node_fd, dinf::MsgType::DISCONNECT,
+                           "a node named '" + name +
+                               "' is already connected; choose another --name");
+        break;
+      }
       if (register_node_in_db(conn_id, node_ip, msg, db_node_id, session_id)) {
         conn = std::make_shared<NodeConnection>();
         conn->db_node_id = db_node_id;
         conn->fd = node_fd;
         conn->ip = node_ip;
+        conn->name = name;
+        sockaddr_in ours{};
+        socklen_t ours_len = sizeof(ours);
+        char our_ip[INET_ADDRSTRLEN] = {};
+        if (getsockname(node_fd, reinterpret_cast<sockaddr *>(&ours), &ours_len) == 0) {
+          inet_ntop(AF_INET, &ours.sin_addr, our_ip, sizeof(our_ip));
+        }
+        conn->our_ip = our_ip;
         conn->listen_port = extract_listen_port(msg);
         conn->last_pong_ms = now_ms();
 
@@ -568,7 +671,11 @@ void handle_node(int node_fd, int conn_id, std::string node_ip) {
   if (conn) {
     {
       std::lock_guard<std::mutex> lock(active_nodes_mutex);
-      active_nodes.erase(db_node_id);
+      // Only if it is still ours: the node may already have reconnected.
+      auto it = active_nodes.find(db_node_id);
+      if (it != active_nodes.end() && it->second == conn) {
+        active_nodes.erase(it);
+      }
     }
     // Tell a waiting Python controller, so it fails fast instead of hanging.
     notify_controller(dinf::MsgType::NODE_ERROR,
@@ -622,25 +729,30 @@ void heartbeat_loop() {
 // JSON snapshot of every connected node for the Python controller.
 std::string cluster_status_json() {
   std::vector<std::shared_ptr<NodeConnection>> nodes;
+  std::vector<std::string> ips;
   {
     std::lock_guard<std::mutex> lock(active_nodes_mutex);
     for (const auto &[id, c] : active_nodes) {
       nodes.push_back(c);
+      ips.push_back(reachable_ip_locked(*c));
     }
   }
   const int64_t now = now_ms();
   std::ostringstream os;
   os << "{\"hb_ms\":" << g_hb_ms << ",\"hb_misses\":" << g_hb_misses
      << ",\"chain\":[";
-  {
-    std::lock_guard<std::mutex> lock(chain_mutex);
-    for (size_t i = 0; i < g_chain.size(); ++i) {
-      os << (i ? "," : "") << g_chain[i];
-    }
+  const std::vector<Stage> chain = get_chain();
+  for (size_t i = 0; i < chain.size(); ++i) {
+    os << (i ? "," : "") << chain[i].node_id;
+  }
+  os << "],\"chain_layers\":["; // empty = split evenly
+  for (size_t i = 0; i < chain.size() && chain[i].layers > 0; ++i) {
+    os << (i ? "," : "") << chain[i].layers;
   }
   os << "],\"nodes\":[";
   bool first = true;
-  for (const auto &c : nodes) {
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const auto &c = nodes[i];
     const int64_t silent = now - c->last_alive_ms();
     const int64_t since_pong = now - c->last_pong_ms.load();
     const int64_t last_progress = std::max(c->last_send_progress_ms.load(),
@@ -657,7 +769,7 @@ std::string cluster_status_json() {
       os << ",";
     }
     first = false;
-    os << "{\"id\":" << c->db_node_id << ",\"ip\":\"" << c->ip
+    os << "{\"id\":" << c->db_node_id << ",\"ip\":\"" << ips[i]
        << "\",\"port\":" << c->listen_port << ",\"alive\":"
        << (alive ? "true" : "false") << ",\"ms_since_pong\":" << since_pong
        << ",\"ms_since_progress\":" << since_progress
@@ -665,6 +777,13 @@ std::string cluster_status_json() {
   }
   os << "]}";
   return os.str();
+}
+
+// Send small messages at once. Otherwise Nagle's algorithm holds back the end of
+// a message until the other side's delayed ACK arrives: about 40 ms per token.
+void set_no_delay(int fd) {
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
 void accept_loop() {
@@ -687,6 +806,7 @@ void accept_loop() {
     setsockopt(node_fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe,
                sizeof(no_sigpipe));
 #endif
+    set_no_delay(node_fd);
 
     char ip_buf[INET_ADDRSTRLEN] = {};
     inet_ntop(AF_INET, &node_addr.sin_addr, ip_buf, sizeof(ip_buf));
@@ -698,8 +818,27 @@ void accept_loop() {
 }
 
 void handle_control_client(int ctrl_fd) {
+  // One controller at a time: node events go to a single connection, so a
+  // second one (say `chain auto` during a run) would steal the first one's.
+  // Wait briefly in case the previous one is just closing.
+  int none = -1;
+  for (int i = 0; !g_active_ctrl_fd.compare_exchange_strong(none, ctrl_fd); ++i) {
+    none = -1;
+    if (i == 20) {
+      dinf::send_message(ctrl_fd, dinf::MsgType::ERROR,
+                         "the orchestrator is busy with another run or 'chain auto'");
+      shutdown(ctrl_fd, SHUT_WR);
+      timeval tv{2, 0};
+      setsockopt(ctrl_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      char buf[256];
+      while (recv(ctrl_fd, buf, sizeof(buf), 0) > 0) { // let it read the reason
+      }
+      close(ctrl_fd);
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
   log_line("[Control] Python controller connected");
-  g_active_ctrl_fd.store(ctrl_fd);
   dinf::MsgType type;
   std::string raw_payload;
 
@@ -719,6 +858,18 @@ void handle_control_client(int ctrl_fd) {
       std::string status = cluster_status_json();
       std::lock_guard<std::mutex> lock(ctrl_send_mutex);
       dinf::send_message(ctrl_fd, dinf::MsgType::CLUSTER_STATUS, status);
+      continue;
+    }
+
+    if (type == dinf::MsgType::SET_CHAIN) {
+      std::vector<Stage> chain;
+      const std::string error = parse_chain(raw_payload, chain)
+                                    ? set_chain(chain)
+                                    : "bad SET_CHAIN payload";
+      std::lock_guard<std::mutex> lock(ctrl_send_mutex);
+      dinf::send_message(ctrl_fd,
+                         error.empty() ? dinf::MsgType::ACK : dinf::MsgType::ERROR,
+                         error.empty() ? "chain set" : error);
       continue;
     }
 
@@ -772,6 +923,7 @@ void control_accept_loop() {
     setsockopt(ctrl_fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe,
                sizeof(no_sigpipe));
 #endif
+    set_no_delay(ctrl_fd);
     std::thread(handle_control_client, ctrl_fd).detach();
   }
 }
@@ -868,7 +1020,9 @@ int main() {
 
   log_line("Commands:\n"
            "  nodes                     List active nodes\n"
-           "  chain <id> <id> ...       Set the chain, in this order\n"
+           "  chain auto [min_nodes]    Measure the nodes and pick the fastest chain\n"
+           "  chain <id> <id> ...       Set the chain, in this order (even split)\n"
+           "  chain <id>:<layers> ...   Set the chain and each node's layers\n"
            "  connect <id1> <id2>       Add the link id1 -> id2 to the chain\n"
            "  chain                     Show the chain\n"
            "  chain clear               Empty the chain\n"
@@ -882,27 +1036,31 @@ int main() {
     } else if (line == "nodes") {
       print_nodes();
     } else if (line.rfind("connect ", 0) == 0) {
-      std::vector<int> ids;
-      if (parse_node_ids(line.substr(8), ids) && ids.size() == 2) {
-        connect_two_nodes(ids[0], ids[1]);
-      } else {
-        log_line("Usage: connect <from_id> <to_id>");
+      std::istringstream iss(line.substr(8));
+      int from = 0, to = 0;
+      std::string rest;
+      std::string error = "Usage: connect <from_id> <to_id>";
+      if (iss >> from >> to && !(iss >> rest)) {
+        error = connect_two_nodes(from, to);
+      }
+      if (!error.empty()) {
+        log_line(error);
       }
     } else if (line == "chain") {
-      std::string text;
-      {
-        std::lock_guard<std::mutex> lock(chain_mutex);
-        text = chain_to_string(g_chain);
-      }
-      log_line("Chain: " + text);
+      log_line("Chain: " + chain_to_string(get_chain()));
     } else if (line == "chain clear") {
       set_chain({});
+    } else if (line == "chain auto" || line.rfind("chain auto ", 0) == 0) {
+      run_chain_auto(line.substr(10));
     } else if (line.rfind("chain ", 0) == 0) {
-      std::vector<int> ids;
-      if (parse_node_ids(line.substr(6), ids)) {
-        set_chain(ids);
-      } else {
-        log_line("Usage: chain <id> <id> ...   (or 'chain', 'chain clear')");
+      std::vector<Stage> chain;
+      std::string error = "Usage: chain <id> <id> ...   or   chain <id>:<layers> ...   "
+                          "(also 'chain', 'chain auto', 'chain clear')";
+      if (parse_chain(line.substr(6), chain)) {
+        error = set_chain(chain);
+      }
+      if (!error.empty()) {
+        log_line(error);
       }
     } else if (line.rfind("ping ", 0) == 0) {
       int id = 0;

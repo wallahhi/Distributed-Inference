@@ -12,7 +12,7 @@ from typing import Any, Tuple
 
 import torch
 
-from operations import get_device, run_assigned_layers, run_layer
+from operations import attention_layers, get_device, run_assigned_blocks, run_block
 
 
 class MsgType(IntEnum):
@@ -58,20 +58,24 @@ def send_message(sock: socket.socket, msg_type: MsgType, payload: bytes) -> None
     sock.sendall(hdr + payload)
 
 
-def unpack_weight_tensor(
-    payload: bytes, device: torch.device
-) -> Tuple[int, str, torch.Tensor]:
-    """Unpack [layer_idx(i32)][name_len(u16)][ndim(u8)][shape(u32*ndim)][name][float32 bytes]."""
-    layer_idx, name_len, ndim = struct.unpack("!iHB", payload[:7])
-    offset = 7
+# How weights travel: as stored in the model file. They are computed in float32.
+WEIGHT_DTYPES = {0: torch.float32, 1: torch.bfloat16, 2: torch.float16}
+
+
+def unpack_weight_rows(payload: bytes) -> tuple[int, str, tuple[int, ...], int, torch.Tensor]:
+    """Unpack [layer(i32)][name_len(u16)][ndim(u8)][dtype(u8)][first_row(u32)][full shape(u32*ndim)][name][data].
+
+    Large weights arrive in several messages, each with some of the rows.
+    Returns (layer, name, full shape, first row, the rows as float32).
+    """
+    layer_idx, name_len, ndim, dtype, first_row = struct.unpack("!iHBBI", payload[:12])
+    offset = 12
     shape = struct.unpack(f"!{ndim}I", payload[offset : offset + 4 * ndim])
     offset += 4 * ndim
     name = payload[offset : offset + name_len].decode("utf-8")
     offset += name_len
-
-    raw_floats = bytearray(payload[offset:])
-    tensor = torch.frombuffer(raw_floats, dtype=torch.float32).reshape(shape).to(device)
-    return layer_idx, name, tensor
+    rows = torch.frombuffer(bytearray(payload[offset:]), dtype=WEIGHT_DTYPES[dtype])
+    return layer_idx, name, shape, first_row, rows.reshape(-1, *shape[1:]).to(torch.float32)
 
 
 def unpack_activation_tensor(
@@ -113,71 +117,89 @@ def truncate_cache(conv_cache: dict[int, dict[str, torch.Tensor]], length: int) 
             layer_cache["v"] = layer_cache["v"][:, :, :length]
 
 
-def benchmark_layer(
-    instructions: dict[str, Any], device: torch.device, prompt_tokens: int, max_layers: int = 4
+def benchmark_blocks(
+    instructions: dict[str, Any], device: torch.device, prompt_tokens: int, copies: int = 4
 ) -> dict[str, Any]:
-    """Time this node the way a real step uses it, with random weights.
+    """Time both kinds of block the way a real step uses them, with random weights.
 
-    A step costs stage_ms + layers * decode_ms, so steps with 1 layer and with
-    `max_layers` layers are timed, and the two numbers follow from the difference.
-      decode_ms:  one layer, one new token, `prompt_tokens` already in the KV cache
-      stage_ms:   fixed cost of a node: unpacking, waking up, GPU sync, packing
-      prefill_ms: one layer, a whole prompt of `prompt_tokens`
+    A step costs stage_ms + layers * layer_ms, so steps with 1 layer and with
+    `copies` layers are timed, and the two numbers follow from the difference.
+    Steps with only attentions and only FFNs then show how a layer's time divides.
+      attn_ms, ffn_ms:  one block, one new token, `prompt_tokens` already in the KV cache
+      ..._prefill_ms:   one block, a whole prompt of `prompt_tokens`
+      stage_ms:         fixed cost of a node: unpacking, waking up, GPU sync, packing
     """
     operations = instructions["operations"]
-    width = int(instructions["n_embd"])
+    width = int(instructions["width"])
     # Every layer gets its own weights: reusing one set would keep it in the CPU
     # cache and look faster than a real model.
     weights = [
         {w["name"]: torch.randn(w["shape"], device=device) * 0.02
-         for step in operations for w in step["weights"]}
-        for _ in range(max_layers)
+         for ops in operations.values() for step in ops for w in step["weights"]}
+        for _ in range(copies)
     ]
 
-    def timed_step(tokens: int, caches: list[dict[str, torch.Tensor]]) -> float:
+    def timed_step(tokens: int, blocks: list[tuple[int, str]], caches: list[dict[str, torch.Tensor]]) -> float:
         packet = pack_activation_tensor(0, 0, 0, torch.randn(1, tokens, width))
         time.sleep(0.01)  # a real node waits for the others between two steps
         start = time.perf_counter()
         x = unpack_activation_tensor(packet, device)[3]
-        for layer_weights, cache in zip(weights, caches):
-            x = run_layer(x, layer_weights, operations, cache)
+        for layer, kind in blocks:
+            x = run_block(x, weights[layer], operations[kind], caches[layer])
             if DEBUG_LAYER_DELAY_S > 0:
-                time.sleep(DEBUG_LAYER_DELAY_S)
+                time.sleep(DEBUG_LAYER_DELAY_S / 2)
         pack_activation_tensor(0, 0, 0, x)  # copies to the CPU, so it waits for a GPU to finish
         return (time.perf_counter() - start) * 1000
 
     def median(values: list[float]) -> float:
         return sorted(values)[len(values) // 2]
 
-    decode: dict[int, list[float]] = {1: [], max_layers: []}
-    prefill: dict[int, list[float]] = {1: [], max_layers: []}
+    layers = range(copies)
+    shapes = {
+        "one": [(0, "attn"), (0, "ffn")],
+        "many": [(i, kind) for i in layers for kind in ("attn", "ffn")],
+        "attn": [(i, "attn") for i in layers],
+        "ffn": [(i, "ffn") for i in layers],
+    }
+    decode: dict[str, list[float]] = {name: [] for name in shapes}
+    prefill: dict[str, list[float]] = {name: [] for name in shapes}
     for round_ in range(5):
-        for layers in decode:
-            caches: list[dict[str, torch.Tensor]] = [{} for _ in range(layers)]
-            first = timed_step(prompt_tokens, caches)
-            steps = [timed_step(1, caches) for _ in range(6)]
+        for name, blocks in shapes.items():
+            caches: list[dict[str, torch.Tensor]] = [{} for _ in layers]
+            first = timed_step(prompt_tokens, blocks, caches)
+            steps = [timed_step(1, blocks, caches) for _ in range(6)]
             if round_ > 0:  # round 0 is warm-up
-                prefill[layers].append(first)
-                decode[layers] += steps
+                prefill[name].append(first)
+                decode[name] += steps
 
-    def per_layer(times: dict[int, list[float]]) -> float:
-        few, many = median(times[1]), median(times[max_layers])
-        # Noise can make the difference meaningless; the average is always sane.
-        slope = (many - few) / (max_layers - 1)
-        return slope if slope > 0 else many / max_layers
+    def solve(times: dict[str, list[float]]) -> tuple[float, float, float]:
+        """(attention, FFN, fixed cost) in ms."""
+        t = {name: median(values) for name, values in times.items()}
+        layer = (t["many"] - t["one"]) / (copies - 1)
+        if layer <= 0:  # noise can make the difference meaningless; the average is always sane
+            layer = t["many"] / copies
+        fixed = max(0.0, t["one"] - layer)
+        attn, ffn = max(t["attn"] - fixed, 0.001), max(t["ffn"] - fixed, 0.001)
+        return layer * attn / (attn + ffn), layer * ffn / (attn + ffn), fixed
 
-    decode_ms = per_layer(decode)
+    attn_ms, ffn_ms, stage_ms = solve(decode)
+    attn_prefill_ms, ffn_prefill_ms, _ = solve(prefill)
     return {
         "device": device.type,
-        "decode_ms": decode_ms,
-        "stage_ms": max(0.0, median(decode[1]) - decode_ms),
-        "prefill_ms": per_layer(prefill),
+        "attn_ms": attn_ms,
+        "ffn_ms": ffn_ms,
+        "attn_prefill_ms": attn_prefill_ms,
+        "ffn_prefill_ms": ffn_prefill_ms,
+        "stage_ms": stage_ms,
     }
 
 
 def serve_worker(port: int) -> None:
     device = get_device()
     instructions: dict[str, Any] | None = None
+    expected: set[tuple[int, str]] = set()  # weights this node must receive
+    cache_layers: list[int] = []            # layers whose KV cache lives here
+    arriving = torch.empty(0)               # the weight being received
     weights: dict[int, dict[str, torch.Tensor]] = {}
     # Map: conversation_id -> { layer_idx -> {"k": Tensor, "v": Tensor} }
     kv_caches: dict[int, dict[int, dict[str, torch.Tensor]]] = {}
@@ -204,12 +226,16 @@ def serve_worker(port: int) -> None:
                 if msg_type == MsgType.ASSIGN_CHAIN:
                     try:
                         instructions = json.loads(payload.decode("utf-8"))
-                        ls = instructions["layer_start"]
-                        le = instructions["layer_end"]
-                        weights = {i: {} for i in range(int(ls), int(le) + 1)}
+                        blocks = instructions["blocks"]
+                        weights = {int(b["layer"]): {} for b in blocks}
+                        expected = {(int(b["layer"]), w["name"]) for b in blocks
+                                    for op in instructions["operations"][b["kind"]] for w in op["weights"]}
+                        cache_layers = attention_layers(instructions)
                         with cache_lock:
                             kv_caches.clear()
-                        reply = f"loaded instructions for layers {ls}..{le}".encode("utf-8")
+                        first, last = blocks[0], blocks[-1]
+                        reply = (f"loaded instructions for {len(blocks)} blocks: layer {first['layer']} "
+                                 f"{first['kind']} .. layer {last['layer']} {last['kind']}").encode("utf-8")
                         send_message(conn, MsgType.ACK, reply)
                     except Exception as exc:
                         send_message(conn, MsgType.ERROR, str(exc).encode("utf-8"))
@@ -218,24 +244,25 @@ def serve_worker(port: int) -> None:
                     # Uses its own weights and caches: whatever is loaded stays as it is.
                     try:
                         req = json.loads(payload.decode("utf-8"))
-                        result = benchmark_layer(req["instructions"], device, int(req["prompt_tokens"]))
+                        result = benchmark_blocks(req["instructions"], device, int(req["prompt_tokens"]))
                         send_message(conn, MsgType.ACK, json.dumps(result).encode("utf-8"))
                     except Exception as exc:
                         send_message(conn, MsgType.ERROR, f"benchmark failed: {exc}".encode("utf-8"))
 
                 elif msg_type == MsgType.LOAD_WEIGHTS:
                     try:
-                        layer_idx, name, tensor = unpack_weight_tensor(payload, device)
+                        layer_idx, name, shape, first_row, rows = unpack_weight_rows(payload)
                         if instructions is None:
                             raise RuntimeError("LOAD_WEIGHTS before ASSIGN_CHAIN")
-                        if layer_idx not in weights:
-                            raise RuntimeError(
-                                f"layer {layer_idx} is outside assigned range "
-                                f"{instructions['layer_start']}..{instructions['layer_end']}"
-                            )
-                        weights[layer_idx][name] = tensor
+                        if (layer_idx, name) not in expected:
+                            raise RuntimeError(f"h.{layer_idx}.{name} is not part of this node's blocks")
+                        if first_row == 0:
+                            arriving = torch.empty(shape, dtype=torch.float32)
+                        arriving[first_row : first_row + len(rows)] = rows
+                        if first_row + len(rows) == shape[0]:
+                            weights[layer_idx][name] = arriving.to(device)
                         reply = (
-                            f"unpacked h.{layer_idx}.{name} {list(tensor.shape)} on {device}"
+                            f"unpacked h.{layer_idx}.{name} {list(shape)} on {device}"
                         ).encode("utf-8")
                         send_message(conn, MsgType.ACK, reply)
                     except Exception as exc:
@@ -256,9 +283,10 @@ def serve_worker(port: int) -> None:
                             #  * more  -> this step was already processed once (a resend
                             #    after a failure): cut back to start_pos and recompute.
                             #    This makes resending any step always safe (idempotent).
-                            first_layer = int(instructions["layer_start"])
+                            # A node with only FFN blocks has no cache, so nothing to
+                            # check or cut: the same input always gives the same output.
                             conv_cache = kv_caches.setdefault(conv_id, {})
-                            have = cached_length(conv_cache, first_layer)
+                            have = cached_length(conv_cache, cache_layers[0]) if cache_layers else start_pos
                             if have < start_pos:
                                 raise RuntimeError(
                                     f"kv cache mismatch for conv {conv_id}: node has {have} "
@@ -267,17 +295,17 @@ def serve_worker(port: int) -> None:
                             if have > start_pos:
                                 truncate_cache(conv_cache, start_pos)
 
-                            def report_layer(_layer_idx: int) -> None:
+                            def report_block() -> None:
                                 if DEBUG_LAYER_DELAY_S > 0:
-                                    time.sleep(DEBUG_LAYER_DELAY_S)
+                                    time.sleep(DEBUG_LAYER_DELAY_S / 2)  # two blocks per layer
                                 send_message(conn, MsgType.PROGRESS, b"")
 
-                            out = run_assigned_layers(
+                            out = run_assigned_blocks(
                                 x,
                                 weights,
                                 instructions,
                                 conv_kv_cache=conv_cache,
-                                on_layer_done=report_layer,
+                                on_block_done=report_block,
                             )
                         send_message(
                             conn,

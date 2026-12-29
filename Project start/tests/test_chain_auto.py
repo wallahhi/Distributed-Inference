@@ -8,7 +8,8 @@
     near   3 ms extra per layer, fast link to `small`
 
 Checks the measurements, the chosen chains, that the predicted speed is close
-to the real one, that recovery takes the best spare, and that a second
+to the real one, that recovery takes the best spare, that a layer
+is cut when whole layers don't fit, and that a second
 controller is refused. Same ports as test_end_to_end.py.
 """
 
@@ -31,7 +32,7 @@ def run(sd_steps=None) -> dict:
 
 def main() -> None:
     sd = e2e.random_state_dict()
-    driver.load_state_dict = lambda *_: sd
+    driver.load_current_model = lambda: e2e.model_of(sd)
     e2e.TOKENS = TOKENS
     reference = e2e.single_process_tokens(sd)
     saved = measure.MEASUREMENTS_PATH.read_bytes() if measure.MEASUREMENTS_PATH.exists() else None
@@ -58,8 +59,8 @@ def main() -> None:
         orch.wait_for("Predicted", timeout=120)
         with OrchestratorClient() as client:
             status = client.cluster_status()
-            nodes, links, plan = measure.load({n["id"]: n for n in status["nodes"]})
-            assert nodes[small].max_layers == 5, nodes[small]
+            nodes, links, plan = measure.load({n["id"]: n for n in status["nodes"]}, "gpt2")
+            assert measure.model_request(e2e.GPT2, 1024).whole_layers(nodes[small]) == 5, nodes[small]
             assert nodes[slow].decode_ms > 40 and nodes[near].decode_ms > 3 > nodes[small].decode_ms, nodes
             assert 29 < links[small, far].latency_ms < 40 and links[small, near].latency_ms < 5, links
             assert len(links) == 20
@@ -106,6 +107,22 @@ def main() -> None:
         assert result["chain"] == [small, far], result["chain"]   # not `slow`, although its ID is lower
         assert result["tokens"] == reference
         print("PASS: recovery took the faster spare, tokens match")
+
+        e2e.stop_all(procs)
+        procs.clear()
+        orch = Proc(["./orchestrator"])
+        procs.append(orch)
+        orch.wait_for("Orchestrator listening")
+        half = start("small", 8181, 0, 512 + 184)    # room for 5 layers + an attention
+        rest = start("near", 8184, 0, 512 + 220)     # room for 6 layers + an FFN
+        time.sleep(1.5)
+        orch.type("chain auto")
+        orch.wait_for("a layer is cut", timeout=120)
+        with OrchestratorClient() as client:
+            status = client.cluster_status()
+        assert dict(zip(status["chain"], status["chain_layers"])) == {half: 5.5, rest: 6.5}, status  # either order fits
+        assert run()["tokens"] == reference
+        print("PASS: whole layers don't fit, so one layer was cut; tokens match")
     finally:
         e2e.stop_all(procs)
         if saved is None:

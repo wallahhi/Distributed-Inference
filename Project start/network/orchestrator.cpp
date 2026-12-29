@@ -292,21 +292,11 @@ void sender_loop(std::shared_ptr<NodeConnection> conn) {
   }
 }
 
-int extract_listen_port(const std::string &hw_json) {
-  const std::string key = "\"listen_port\":";
-  size_t pos = hw_json.find(key);
-  if (pos == std::string::npos) {
-    return 0;
-  }
-  pos += key.size();
-  while (pos < hw_json.size() && hw_json[pos] == ' ') {
-    ++pos;
-  }
-  try {
-    return std::stoi(hw_json.substr(pos));
-  } catch (...) {
-    return 0;
-  }
+// Value of a whole-number field in our own hardware JSON, or 0.
+int extract_int(const std::string &json, const std::string &field) {
+  const std::string key = "\"" + field + "\":";
+  const size_t pos = json.find(key);
+  return pos == std::string::npos ? 0 : std::atoi(json.c_str() + pos + key.size());
 }
 
 // Value of a string field in our own hardware JSON (names have no escapes).
@@ -415,7 +405,7 @@ bool send_json_to_node(int node_id, const std::string &json_payload,
 // with the right generation when a run starts.
 struct Stage {
   int node_id = 0;
-  int layers = 0; // 0 for every stage = split the model evenly
+  int half_layers = 0; // 0 for every stage = split the model evenly
 };
 std::mutex chain_mutex;
 std::vector<Stage> g_chain;
@@ -425,12 +415,17 @@ std::vector<Stage> get_chain() {
   return g_chain;
 }
 
+// 11 half layers -> "5.5": five layers plus the attention of the next one.
+std::string layers_to_string(int half_layers) {
+  return std::to_string(half_layers / 2) + (half_layers % 2 ? ".5" : "");
+}
+
 std::string chain_to_string(const std::vector<Stage> &chain) {
   std::string out;
   for (size_t i = 0; i < chain.size(); ++i) {
     out += (i ? " -> " : "") + std::to_string(chain[i].node_id);
-    if (chain[i].layers > 0) {
-      out += " (" + std::to_string(chain[i].layers) + " layers)";
+    if (chain[i].half_layers > 0) {
+      out += " (" + layers_to_string(chain[i].half_layers) + " layers)";
     }
   }
   return out.empty() ? "(empty)" : out;
@@ -468,7 +463,7 @@ std::string set_chain(const std::vector<Stage> &chain) {
 std::string connect_two_nodes(int from, int to) {
   std::vector<Stage> chain = get_chain();
   for (Stage &s : chain) {
-    s.layers = 0;
+    s.half_layers = 0;
   }
   if (chain.empty()) {
     chain = {{from, 0}, {to, 0}};
@@ -484,7 +479,8 @@ std::string connect_two_nodes(int from, int to) {
   return set_chain(chain);
 }
 
-// Read "2 1 3" (even split) or "2:6 1:4 3:2" (node:layers, for every node).
+// Read "2 1 3" (even split) or "2:5.5 1:6.5" (node:layers, for every node).
+// Halves are allowed because a layer can be cut between attention and FFN.
 bool parse_chain(const std::string &text, std::vector<Stage> &chain) {
   std::istringstream iss(text);
   std::string word;
@@ -495,14 +491,19 @@ bool parse_chain(const std::string &text, std::vector<Stage> &chain) {
     if (!(item >> s.node_id)) {
       return false;
     }
-    if (item >> colon && (colon != ':' || !(item >> s.layers) || s.layers < 1)) {
-      return false;
+    if (item >> colon) {
+      double layers = 0;
+      if (colon != ':' || !(item >> layers) || layers < 0.5 || layers > 10000 ||
+          layers * 2 != static_cast<int>(layers * 2)) {
+        return false;
+      }
+      s.half_layers = static_cast<int>(layers * 2);
     }
     if (item >> colon) {
       return false; // something left over, such as "2:6x"
     }
     chain.push_back(s);
-    if ((s.layers > 0) != (chain.front().layers > 0)) {
+    if ((s.half_layers > 0) != (chain.front().half_layers > 0)) {
       return false; // layer counts for some nodes only
     }
   }
@@ -566,12 +567,20 @@ void handle_node(int node_fd, int conn_id, std::string node_ip) {
   while (recv_message_progress(node_fd, type, msg, on_recv_progress)) {
     if (type == dinf::MsgType::HARDWARE_INFO && db_node_id == -1) {
       const std::string name = extract_string(msg, "node_name");
-      if (name_in_use(name)) {
-        log_line("[Conn " + std::to_string(conn_id) + "] Refused: a node named '" +
-                 name + "' is already connected");
-        dinf::send_message(node_fd, dinf::MsgType::DISCONNECT,
-                           "a node named '" + name +
-                               "' is already connected; choose another --name");
+      const int version = extract_int(msg, "protocol");
+      std::string refusal;
+      if (version != dinf::kProtocolVersion) {
+        refusal = "node '" + name + "' at " + node_ip + " runs " +
+                  (version < dinf::kProtocolVersion ? "an older" : "a newer") +
+                  " version than the orchestrator; run 'git pull' and recompile "
+                  "on both computers";
+      } else if (name_in_use(name)) {
+        refusal = "a node named '" + name +
+                  "' is already connected; choose another --name";
+      }
+      if (!refusal.empty()) {
+        log_line("[Conn " + std::to_string(conn_id) + "] Refused: " + refusal);
+        dinf::send_message(node_fd, dinf::MsgType::DISCONNECT, refusal);
         break;
       }
       if (register_node_in_db(conn_id, node_ip, msg, db_node_id, session_id)) {
@@ -587,7 +596,7 @@ void handle_node(int node_fd, int conn_id, std::string node_ip) {
           inet_ntop(AF_INET, &ours.sin_addr, our_ip, sizeof(our_ip));
         }
         conn->our_ip = our_ip;
-        conn->listen_port = extract_listen_port(msg);
+        conn->listen_port = extract_int(msg, "listen_port");
         conn->last_pong_ms = now_ms();
 
         {
@@ -739,15 +748,15 @@ std::string cluster_status_json() {
   }
   const int64_t now = now_ms();
   std::ostringstream os;
-  os << "{\"hb_ms\":" << g_hb_ms << ",\"hb_misses\":" << g_hb_misses
+  os << "{\"protocol\":" << dinf::kProtocolVersion << ",\"hb_ms\":" << g_hb_ms << ",\"hb_misses\":" << g_hb_misses
      << ",\"chain\":[";
   const std::vector<Stage> chain = get_chain();
   for (size_t i = 0; i < chain.size(); ++i) {
     os << (i ? "," : "") << chain[i].node_id;
   }
   os << "],\"chain_layers\":["; // empty = split evenly
-  for (size_t i = 0; i < chain.size() && chain[i].layers > 0; ++i) {
-    os << (i ? "," : "") << chain[i].layers;
+  for (size_t i = 0; i < chain.size() && chain[i].half_layers > 0; ++i) {
+    os << (i ? "," : "") << layers_to_string(chain[i].half_layers);
   }
   os << "],\"nodes\":[";
   bool first = true;
@@ -1022,7 +1031,7 @@ int main() {
            "  nodes                     List active nodes\n"
            "  chain auto [min_nodes]    Measure the nodes and pick the fastest chain\n"
            "  chain <id> <id> ...       Set the chain, in this order (even split)\n"
-           "  chain <id>:<layers> ...   Set the chain and each node's layers\n"
+           "  chain <id>:<layers> ...   Set the chain and each node's layers (5.5 = 5 + an attention)\n"
            "  connect <id1> <id2>       Add the link id1 -> id2 to the chain\n"
            "  chain                     Show the chain\n"
            "  chain clear               Empty the chain\n"

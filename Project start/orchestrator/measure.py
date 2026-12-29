@@ -20,17 +20,22 @@ from typing import Any
 
 from controller import HEADER_FMT, HEADER_SIZE, MsgType, NodeError, OrchestratorClient, recv_exact
 from db import get_connection
-from instructions import GPT2_SMALL_CONFIG, build_node_instructions, layer_bytes
+from instructions import layer_instructions
+from models import ATTN, FFN, ModelSpec, UnsupportedModel
 from planner import ORCH, Link, Node, NoPlan, Plan, Request, plan_chain, tier
+from use_model import current_spec
 
 MEASUREMENTS_PATH = Path(__file__).resolve().parent / "measurements.json"
 RESERVED_MB = 512  # kept free on every node for Python and PyTorch themselves
 
 
-def gpt2_request(target_tps: float = 20.0) -> Request:
+def model_request(spec: ModelSpec, context: int, target_tps: float = 20.0) -> Request:
+    size = spec.block_mb(context)
     return Request(
-        n_layers=int(GPT2_SMALL_CONFIG["n_layer"]),
-        bytes_per_token=4 * int(GPT2_SMALL_CONFIG["n_embd"]),
+        n_layers=spec.n_layers,
+        bytes_per_token=4 * spec.width,
+        attn_mb=size[ATTN],
+        ffn_mb=size[FFN],
         target_tps=target_tps,
     )
 
@@ -45,10 +50,9 @@ def allocated_memory_mb(node_ids: list[int]) -> dict[int, tuple[int, int]]:
     return {int(r["id"]): (int(r["allocated_ram_mb"]), int(r["allocated_vram_mb"])) for r in rows}
 
 
-def layers_that_fit(device: str, ram_mb: int, vram_mb: int) -> int:
-    """Layers a node can hold. A CUDA GPU has its own memory; a Mac's GPU shares the RAM."""
-    memory_mb = vram_mb if device == "cuda" else ram_mb
-    return max(0, (memory_mb - RESERVED_MB) * 1024 * 1024 // layer_bytes())
+def usable_mb(device: str, ram_mb: int, vram_mb: int) -> int:
+    """Memory for the model. A CUDA GPU has its own memory; a Mac's GPU shares the RAM."""
+    return max(0, (vram_mb if device == "cuda" else ram_mb) - RESERVED_MB)
 
 
 def probe_from_here(ip: str, port: int) -> Link:
@@ -74,7 +78,7 @@ def probe_from_here(ip: str, port: int) -> Link:
     return Link(rtt / 2, mbps)
 
 
-def measure(client: OrchestratorClient, live: list[dict[str, Any]], req: Request
+def measure(client: OrchestratorClient, live: list[dict[str, Any]], req: Request, spec: ModelSpec
             ) -> tuple[list[Node], dict[tuple[int, int], Link]]:
     """One measurement at a time: two at once would slow each other down."""
     addr = {int(n["id"]): (str(n["ip"]), int(n["port"])) for n in live}
@@ -83,7 +87,7 @@ def measure(client: OrchestratorClient, live: list[dict[str, Any]], req: Request
     links: dict[tuple[int, int], Link] = {}
 
     print("[Measure] Speed of each node...", flush=True)
-    question = json.dumps({"instructions": build_node_instructions(0, 0),
+    question = json.dumps({"instructions": layer_instructions(spec, 0, 0),
                            "prompt_tokens": req.prompt_tokens}).encode("utf-8")
     for nid in addr:
         try:
@@ -91,9 +95,8 @@ def measure(client: OrchestratorClient, live: list[dict[str, Any]], req: Request
         except NodeError as exc:
             print(f"  left out: {exc}")
             continue
-        nodes.append(Node(nid, float(r["decode_ms"]), float(r["prefill_ms"]),
-                          layers_that_fit(r["device"], *memory.get(nid, (0, 0))),
-                          float(r["stage_ms"])))
+        nodes.append(Node(nid, r["attn_ms"], r["ffn_ms"], r["attn_prefill_ms"], r["ffn_prefill_ms"],
+                          usable_mb(r["device"], *memory.get(nid, (0, 0))), r["stage_ms"]))
 
     print("[Measure] Links...", flush=True)
     ids = [n.id for n in nodes]
@@ -123,9 +126,10 @@ def measure(client: OrchestratorClient, live: list[dict[str, Any]], req: Request
 
 
 def show(nodes: list[Node], links: dict[tuple[int, int], Link], req: Request) -> None:
-    print("\n  node  tier  layers/s  ms per layer  ms per step  fits layers")
+    print("\n  node  tier  layers/s  attention ms   FFN ms  ms per step   memory  whole layers")
     for n in nodes:
-        print(f"  {n.id:>4}  {tier(n, nodes):>4}  {n.speed:>8.0f}  {n.decode_ms:>12.2f}  {n.stage_ms:>11.2f}  {n.max_layers:>11}")
+        print(f"  {n.id:>4}  {tier(n, nodes):>4}  {n.speed:>8.0f}  {n.attn_ms:>12.2f}  {n.ffn_ms:>7.2f}  "
+              f"{n.stage_ms:>11.2f}  {n.memory_mb:>4.0f} MB  {req.whole_layers(n):>12}")
     print(f"\n  The model needs {req.n_layers * req.target_tps:.0f} layers/s "
           f"({req.n_layers} layers x {req.target_tps:g} tokens/s)")
     print("\n  link            latency      bandwidth")
@@ -136,20 +140,24 @@ def show(nodes: list[Node], links: dict[tuple[int, int], Link], req: Request) ->
         print(f"  {name:<12} {link.latency_ms:>7.2f} ms  {link.mbps:>8.0f} Mbps")
 
 
-def save(live: list[dict[str, Any]], nodes: list[Node], links: dict[tuple[int, int], Link], plan: Plan) -> None:
+def save(live: list[dict[str, Any]], nodes: list[Node], links: dict[tuple[int, int], Link], plan: Plan,
+         model: str) -> None:
     addr = {int(n["id"]): f"{n['ip']}:{n['port']}" for n in live}
     MEASUREMENTS_PATH.write_text(json.dumps({
         "measured_at": time.time(),
+        "model": model,
         "nodes": [{**vars(n), "address": addr[n.id]} for n in nodes],
         "links": [[a, b, link.latency_ms, link.mbps] for (a, b), link in links.items()],
         "plan": {"chain": plan.chain, "layers": plan.layers, "token_ms": plan.token_ms},
     }, indent=1), encoding="utf-8")
 
 
-def load(live: dict[int, dict[str, Any]]) -> tuple[dict[int, Node], dict[tuple[int, int], Link], dict[str, Any]]:
-    """Saved measurements for nodes still at the same address; empty if there are none."""
+def load(live: dict[int, dict[str, Any]], model: str) -> tuple[dict[int, Node], dict[tuple[int, int], Link], dict[str, Any]]:
+    """Saved measurements of this model for nodes still at the same address; empty if there are none."""
     try:
         data = json.loads(MEASUREMENTS_PATH.read_text(encoding="utf-8"))
+        if data["model"] != model:
+            return {}, {}, {}
         nodes = {}
         for n in data["nodes"]:
             now = live.get(int(n["id"]))
@@ -166,23 +174,25 @@ def load(live: dict[int, dict[str, Any]]) -> tuple[dict[int, Node], dict[tuple[i
 
 
 def auto_chain(min_nodes: int = 1, target_tps: float = 20.0) -> Plan:
-    req = gpt2_request(target_tps)
+    spec, context = current_spec()
+    req = model_request(spec, context, target_tps)
+    print(f"[Measure] Model: {spec.name}, up to {context} tokens per conversation", flush=True)
     with OrchestratorClient() as client:
         live = sorted((n for n in client.cluster_status()["nodes"]
                        if n["alive"] and n["status"].get("worker_ok", True)), key=lambda n: n["id"])
         if not live:
             raise RuntimeError("no live nodes (a node that has just joined needs a second)")
         started = time.monotonic()
-        nodes, links = measure(client, live, req)
+        nodes, links = measure(client, live, req, spec)
         if not nodes:
             raise RuntimeError("no node could be measured")
         show(nodes, links, req)
         plan = plan_chain(nodes, links, req, min_nodes)
-        client.set_chain(" ".join(f"{i}:{k}" for i, k in zip(plan.chain, plan.layers)))
-        save(live, nodes, links, plan)
+        client.set_chain(" ".join(f"{i}:{k:g}" for i, k in zip(plan.chain, plan.layers)))
+        save(live, nodes, links, plan, spec.name)
 
     spares = sorted({n.id for n in nodes} - set(plan.chain))
-    print(f"\n  Chosen: {' -> '.join(f'{i} ({k} layers)' for i, k in zip(plan.chain, plan.layers))}"
+    print(f"\n  Chosen: {' -> '.join(f'{i} ({k:g} layers)' for i, k in zip(plan.chain, plan.layers))}"
           f"   spares: {spares or 'none'}")
     print(f"  Predicted: {plan.token_ms:.1f} ms per token, {plan.prompt_ms:.0f} ms for a "
           f"{req.prompt_tokens}-token prompt (measured in {time.monotonic() - started:.0f} s)")
@@ -206,5 +216,5 @@ if __name__ == "__main__":
         auto_chain(args.min_nodes, args.target)
     except ConnectionRefusedError:
         sys.exit("Error: no orchestrator on 127.0.0.1:8079. Start ./orchestrator first.")
-    except (RuntimeError, NoPlan, OSError, sqlite3.Error) as exc:
+    except (RuntimeError, NoPlan, UnsupportedModel, OSError, sqlite3.Error) as exc:
         sys.exit(f"Error: {exc}")

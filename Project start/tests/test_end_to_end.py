@@ -21,21 +21,27 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 NETWORK = ROOT / "network"
+# Tests choose their own model, whatever use_model.py was last given.
+os.environ["DINF_MODEL_CHOICE"] = str(Path(tempfile.mkdtemp()) / "current_model.json")
 sys.path[:0] = [str(ROOT / "orchestrator"), str(ROOT / "node")]
 
 import torch  # noqa: E402
 
 import worker as driver  # noqa: E402  (orchestrator/worker.py)
-from controller import build_dummy_state_dict  # noqa: E402
-from instructions import GPT2_SMALL_CONFIG, build_node_instructions  # noqa: E402
-from operations import run_assigned_layers  # noqa: E402
+from controller import random_weights  # noqa: E402
+from instructions import block_weights, layer_instructions  # noqa: E402
+from models import GPT2_SMALL_CONFIG, describe_model  # noqa: E402
+from operations import run_assigned_blocks  # noqa: E402
+from use_model import Gpt2Tokenizer, Model  # noqa: E402
 
+GPT2 = describe_model(GPT2_SMALL_CONFIG, "gpt2")
 LAYERS = 6
 TOKENS = 6
 PROMPT = "Hello AI"
@@ -88,7 +94,7 @@ def stop_all(procs: list[Proc]) -> None:
 def random_state_dict() -> dict[str, torch.Tensor]:
     torch.manual_seed(0)
     c = GPT2_SMALL_CONFIG
-    sd = build_dummy_state_dict(build_node_instructions(0, LAYERS - 1))
+    sd = random_weights(layer_instructions(GPT2, 0, LAYERS - 1), GPT2.layer_prefix)
     # Larger weights than the real initialisation, so that tokens vary.
     sd = {k: v * 4 for k, v in sd.items()}
     for i in range(LAYERS):
@@ -102,15 +108,22 @@ def random_state_dict() -> dict[str, torch.Tensor]:
     return sd
 
 
+def model_of(sd: dict[str, torch.Tensor]) -> Model:
+    """What the driver would load, but with these GPT-2 weights."""
+    return Model(GPT2, GPT2.max_positions, sd, Gpt2Tokenizer())
+
+
 def single_process_tokens(sd: dict[str, torch.Tensor]) -> list[int]:
     """Same model in one process, without a KV cache (recomputes every token)."""
-    inst = build_node_instructions(0, LAYERS - 1)
-    names = [w["name"] for step in inst["operations"] for w in step["weights"]]
-    weights = {i: {n: sd[f"transformer.h.{i}.{n}"] for n in names} for i in range(LAYERS)}
-    tokens = driver.tokenize(PROMPT)
+    inst = layer_instructions(GPT2, 0, LAYERS - 1)
+    weights: dict[int, dict[str, torch.Tensor]] = {}
+    for layer, w in block_weights(inst):
+        weights.setdefault(layer, {})[w["name"]] = sd[f"transformer.h.{layer}.{w['name']}"]
+    ends = driver.Ends(model_of(sd))
+    tokens = Gpt2Tokenizer().encode(PROMPT)
     for _ in range(TOKENS):
-        hidden = run_assigned_layers(driver.preprocess_embeddings(tokens, sd), weights, inst)
-        tokens.append(driver.predict_next_token(hidden, sd)[0])
+        hidden = run_assigned_blocks(ends.start(tokens), weights, inst)
+        tokens.append(ends.next_token(hidden))
     return tokens
 
 
@@ -125,7 +138,7 @@ def expect_error(text: str) -> None:
 
 def main() -> None:
     sd = random_state_dict()
-    driver.load_state_dict = lambda *_: sd
+    driver.load_current_model = lambda: model_of(sd)
     reference = single_process_tokens(sd)
     assert len(set(reference[-TOKENS:])) > 1, "test model is degenerate"
 

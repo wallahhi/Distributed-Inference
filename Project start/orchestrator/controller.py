@@ -8,11 +8,12 @@ import socket
 import struct
 import time
 from enum import IntEnum
-from typing import Any, Callable, Tuple
+from typing import Any, Callable, Iterator, Mapping, Tuple
 
 import torch
 
-from instructions import build_node_instructions
+from instructions import block_weights, layer_instructions
+from use_model import current_spec
 
 
 class MsgType(IntEnum):
@@ -46,6 +47,9 @@ class MsgType(IntEnum):
     ACK = 0xFE
     ERROR = 0xFF
 
+
+# Must match kProtocolVersion in network/protocol.hpp.
+PROTOCOL_VERSION = 4
 
 HEADER_FMT = "!BI"  # 1-byte MsgType + 4-byte payload_len (matches protocol.hpp)
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
@@ -178,7 +182,11 @@ class OrchestratorClient:
         if reply_type != MsgType.CLUSTER_STATUS:
             raise RuntimeError(reply.decode("utf-8", errors="replace") if reply_type == MsgType.ERROR
                                else f"Unexpected reply to CLUSTER_STATUS: {reply_type.name}")
-        return json.loads(reply.decode("utf-8"))
+        status = json.loads(reply.decode("utf-8"))
+        if status.get("protocol") != PROTOCOL_VERSION:
+            raise RuntimeError("the running orchestrator is a different version from these Python files: "
+                               "recompile network/orchestrator.cpp and restart it")
+        return status
 
     def set_chain(self, text: str) -> None:
         """Same as typing `chain <text>` in the orchestrator terminal."""
@@ -278,64 +286,63 @@ class OrchestratorClient:
         return self.completions.pop(0)
 
 
-def pack_weight_tensor(layer_idx: int, name: str, tensor: torch.Tensor) -> bytes:
-    """Pack one weight tensor as: [layer_idx(i32)][name_len(u16)][ndim(u8)][shape(u32*ndim)][name][float32 bytes]."""
-    t = tensor.detach().to(dtype=torch.float32, device="cpu").contiguous()
-    name_bytes = name.encode("utf-8")
-    shape = list(t.shape)
-    header = struct.pack(
-        f"!iHB{len(shape)}I",
-        layer_idx,
-        len(name_bytes),
-        len(shape),
-        *shape,
-    )
-    return header + name_bytes + t.numpy().tobytes()
+MAX_WEIGHT_BYTES = 32 * 1024 * 1024  # per message; larger weights go in several (the frame limit is 64 MB)
+MAX_IN_FLIGHT = 8                    # weight messages a node hasn't confirmed yet
+
+
+def pack_weight(layer_idx: int, name: str, tensor: torch.Tensor) -> Iterator[bytes]:
+    """Pack a weight, in its stored precision, as one or more messages:
+    [layer(i32)][name_len(u16)][ndim(u8)][dtype(u8)][first_row(u32)][full shape(u32*ndim)][name][data]."""
+    dtype = {torch.bfloat16: 1, torch.float16: 2}.get(tensor.dtype, 0)
+    t = (tensor if dtype else tensor.to(torch.float32)).detach().cpu().contiguous()
+    name_bytes, shape = name.encode("utf-8"), list(t.shape)
+    rows_per_message = max(1, MAX_WEIGHT_BYTES * shape[0] // (t.numel() * t.element_size()))
+    for first in range(0, shape[0], rows_per_message):
+        rows = t[first : first + rows_per_message]
+        data = rows.view(torch.int16) if dtype else rows  # numpy has no bfloat16; the bytes are what counts
+        yield (struct.pack(f"!iHBBI{len(shape)}I", layer_idx, len(name_bytes), len(shape), dtype, first, *shape)
+               + name_bytes + data.numpy().tobytes())
 
 
 def send_weights_for_node(
     client: OrchestratorClient,
     node_id: int,
     instructions: dict[str, Any],
-    state_dict: dict[str, torch.Tensor],
+    weights: Mapping[str, torch.Tensor],
+    layer_prefix: str,
 ) -> int:
-    """Send each layer's weights to `node_id` in the exact order defined by `instructions`."""
-    layer_start = int(instructions["layer_start"])
-    layer_end = int(instructions["layer_end"])
-    sent_count = 0
+    """Send the weights of this node's blocks, in the order they are used.
+    Returns the number of messages, each of which the node will confirm."""
+    sent = 0
 
-    for layer_idx in range(layer_start, layer_end + 1):
-        for step in instructions["operations"]:
-            for w in step["weights"]:
-                w_name = w["name"]
-                full_key = f"transformer.h.{layer_idx}.{w_name}"
-                if full_key not in state_dict:
-                    raise KeyError(f"Missing weight in state_dict: {full_key}")
+    def confirmed() -> int:
+        return sum(node_id_of(a) == node_id for a in client.node_acks)
 
-                tensor = state_dict[full_key]
-                if list(tensor.shape) != list(w["shape"]):
-                    raise ValueError(
-                        f"Shape mismatch for {full_key}: expected {w['shape']}, got {list(tensor.shape)}"
-                    )
+    before = confirmed()
+    for layer_idx, w in block_weights(instructions):
+        tensor = weights[layer_prefix.format(layer=layer_idx) + w["name"]]
+        if list(tensor.shape) != list(w["shape"]):
+            raise ValueError(f"Shape mismatch for layer {layer_idx} {w['name']}: "
+                             f"expected {w['shape']}, got {list(tensor.shape)}")
+        for packet in pack_weight(layer_idx, w["name"], tensor):
+            # Don't get far ahead of the node, or the whole model would pile up
+            # in the orchestrator's queue. If the node fails, stop waiting: the
+            # caller sees its error when it collects the ACKs.
+            waiting_since = time.monotonic()
+            while (sent - (confirmed() - before) >= MAX_IN_FLIGHT and not client.node_errors
+                   and time.monotonic() - waiting_since < 120):
+                client.poll(0.5)
+            rtype, rmsg = client.send_bytes(node_id, packet, MsgType.LOAD_WEIGHTS)
+            if rtype != MsgType.ACK:
+                raise NodeError(f"[node {node_id}] weights refused: {rmsg}")
+            sent += 1
+    return sent
 
-                packet = pack_weight_tensor(layer_idx, w_name, tensor)
-                rtype, rmsg = client.send_bytes(node_id, packet, MsgType.LOAD_WEIGHTS)
-                if rtype != MsgType.ACK:
-                    raise RuntimeError(f"Failed sending {full_key} to node {node_id}: {rmsg}")
-                sent_count += 1
 
-    return sent_count
-
-
-def build_dummy_state_dict(instructions: dict[str, Any]) -> dict[str, torch.Tensor]:
-    """Generate random float32 GPT-2 weights for testing without downloading a checkpoint."""
-    sd: dict[str, torch.Tensor] = {}
-    for layer_idx in range(int(instructions["layer_start"]), int(instructions["layer_end"]) + 1):
-        for step in instructions["operations"]:
-            for w in step["weights"]:
-                key = f"transformer.h.{layer_idx}.{w['name']}"
-                sd[key] = torch.randn(w["shape"], dtype=torch.float32) * 0.02
-    return sd
+def random_weights(instructions: dict[str, Any], layer_prefix: str) -> dict[str, torch.Tensor]:
+    """Random float32 weights for testing without downloading a model."""
+    return {layer_prefix.format(layer=layer) + w["name"]: torch.randn(w["shape"], dtype=torch.float32) * 0.02
+            for layer, w in block_weights(instructions)}
 
 
 def pack_activation_tensor(
@@ -368,12 +375,12 @@ def unpack_activation_tensor(payload: bytes) -> tuple[int, int, int, torch.Tenso
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Send commands and weights from Python to C++ orchestrator.")
     parser.add_argument("node_id", type=int, help="Target node_id in cluster")
-    parser.add_argument("layer_start", type=int, help="First GPT-2 layer index (e.g. 0)")
-    parser.add_argument("layer_end", type=int, help="Last GPT-2 layer index (e.g. 3)")
+    parser.add_argument("layer_start", type=int, help="First layer index (e.g. 0)")
+    parser.add_argument("layer_end", type=int, help="Last layer index (e.g. 3)")
     parser.add_argument(
         "--with-weights",
         action="store_true",
-        help="Also send dummy GPT-2 weights for the assigned layers.",
+        help="Also send random weights for the assigned layers.",
     )
     parser.add_argument(
         "--next-ip",
@@ -393,7 +400,8 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    inst = build_node_instructions(args.layer_start, args.layer_end)
+    spec, _ = current_spec()
+    inst = layer_instructions(spec, args.layer_start, args.layer_end)
     with OrchestratorClient() as client:
         if args.next_ip and args.next_port > 0:
             rtype, rmsg = client.send_bytes(
@@ -405,11 +413,11 @@ if __name__ == "__main__":
         rtype, rmsg = client.send_json(args.node_id, inst, MsgType.ASSIGN_CHAIN)
         print(f"Control reply [{rtype.name}]: {rmsg}")
         if args.with_weights:
-            sd = build_dummy_state_dict(inst)
-            count = send_weights_for_node(client, args.node_id, inst, sd)
+            sd = random_weights(inst, spec.layer_prefix)
+            count = send_weights_for_node(client, args.node_id, inst, sd, spec.layer_prefix)
             print(f"Sent {count} weight tensors for layers {args.layer_start}..{args.layer_end} to node {args.node_id}")
         if args.infer_test:
-            x = torch.randn(1, 4, inst["n_embd"], dtype=torch.float32)
+            x = torch.randn(1, 4, spec.width, dtype=torch.float32)
             rtype, rmsg = client.send_bytes(args.node_id, pack_activation_tensor(x), MsgType.INFER_TASK)
             print(f"Infer dispatch [{rtype.name}]: {rmsg}")
 

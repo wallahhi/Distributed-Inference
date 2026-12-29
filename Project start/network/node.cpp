@@ -54,6 +54,10 @@ std::atomic<uint32_t> g_generation{0};
 // while the node is busy, the node is hung (heartbeats alone can't see that).
 std::atomic<uint64_t> g_progress{0};
 std::atomic<uint64_t> g_stale_rejected{0};
+// True if this node runs only FFN blocks. It then has no KV cache: nothing to
+// rebuild if it is replaced, and no log to keep, because a replay can simply
+// pass through it and be computed again.
+std::atomic<bool> g_stateless{false};
 int g_ack_timeout_ms = 1000;
 int g_next_hop_port = 0; // under peer_mutex
 // Test-only: extra one-way delay to peers, by their port, to imitate a slow
@@ -454,7 +458,7 @@ void run_compute(const WorkItem &item) {
     std::lock_guard<std::mutex> lock(state_mutex);
     ConvState &cs = g_convs[h.conv_id];
     cs.processed = end;
-    if (!last) {
+    if (!last && !g_stateless) {
       // A resent step replaces anything logged from its position onwards.
       while (!cs.log.empty() && cs.log.back().first >= h.start_pos) {
         cs.log.pop_back();
@@ -466,8 +470,18 @@ void run_compute(const WorkItem &item) {
     }
   }
 
+  if (replay && g_stateless) {
+    // No cache here: the replay is meant for a node further down the chain.
+    std::lock_guard<std::mutex> lock(peer_mutex);
+    if (g_next_hop_fd == -1 ||
+        !dinf::send_message(g_next_hop_fd, dinf::MsgType::REPLAY_TASK, out)) {
+      abandon_next_hop_locked();
+      send_to_orch(dinf::MsgType::ERROR, "replay send to next node failed");
+    }
+    return;
+  }
   if (replay) {
-    // Replays rebuild state only; they are never forwarded.
+    // This node's cache was what the replay had to rebuild: it ends here.
     if (item.from_orch) {
       send_to_orch(dinf::MsgType::ACK, "replayed conv " +
                                            std::to_string(h.conv_id) + " up to " +
@@ -491,6 +505,7 @@ void run_worker_command(const WorkItem &item) {
   forward_to_worker(item.type, item.payload, w_rtype, w_reply);
   if (w_rtype == dinf::MsgType::ACK) {
     if (item.type == dinf::MsgType::ASSIGN_CHAIN) {
+      g_stateless = item.payload.find("\"stateless\": true") != std::string::npos;
       std::lock_guard<std::mutex> lock(state_mutex);
       g_convs.clear();
     } else if (item.type == dinf::MsgType::CLEAR_CACHE && item.payload.size() >= 8) {
@@ -638,7 +653,8 @@ void replace_next_hop(int new_fd, bool is_last, int port = 0) {
 
 // REPLAY_FROM_LOG [conv u64][upto u32]: send our logged outputs covering
 // tokens [0, upto) to the next node as REPLAY_TASKs, so a replacement node
-// can rebuild its KV cache without the rest of the chain recomputing.
+// can rebuild its KV cache without the rest of the chain recomputing. FFN-only
+// nodes in between compute the replay and pass it on.
 void handle_replay_from_log(const std::string &payload) {
   if (payload.size() < 12) {
     send_to_orch(dinf::MsgType::ERROR, "bad REPLAY_FROM_LOG payload");
@@ -1025,6 +1041,10 @@ int main(int argc, char **argv) {
     std::cerr << "Failed to collect hardware info from hardware_info.py\n";
     return 1;
   }
+
+  // This program's version, so that a node that was updated but not recompiled is caught.
+  hw_json.insert(hw_json.find('{') + 1,
+                 "\"protocol\": " + std::to_string(dinf::kProtocolVersion) + ", ");
 
   int listen_port = extract_listen_port(hw_json);
 

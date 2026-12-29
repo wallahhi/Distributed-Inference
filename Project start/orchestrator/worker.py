@@ -1,4 +1,4 @@
-"""Orchestrator-side GPT-2 driver: embeddings, next-token prediction, and fault recovery.
+"""Orchestrator-side driver: embeddings, next-token prediction, and fault recovery.
 
 Normal path (no extra messages per token):
     Python -> node 1 -> node 2 -> ... -> last node -> orchestrator -> Python
@@ -7,11 +7,12 @@ While waiting for each step, the controller watches the cluster (heartbeat
 status from orchestrator.cpp, node errors) and, when something fails:
     1. diagnoses which stage failed and how (dead, hung, broken link, ...),
     2. replaces the failed node with a spare and bumps the chain generation,
-    3. rebuilds the replacement's KV cache by replaying the previous node's log
-       (or, for stage 1, from Python's own tokens),
+    3. rebuilds the replacement's KV cache by replaying the log of the nearest
+       earlier node that has one (or, for stage 1, from Python's own tokens).
+       A node with only FFN blocks has no cache, so this step is skipped for it,
     4. resends the step from stage 1. Every node cuts its cache back to the
        step's start, so the resend is always safe.
-If the previous node's log is unusable, it falls back to a full re-prefill.
+If that log is unusable, it falls back to a full re-prefill.
 """
 
 import argparse
@@ -20,10 +21,8 @@ import struct
 import sys
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-import tiktoken
 import torch
 import torch.nn.functional as F
 
@@ -37,62 +36,52 @@ from controller import (
     unpack_activation_tensor,
 )
 from instructions import (
-    GPT2_SMALL_CONFIG,
+    ATTN,
+    BLOCKS_PER_LAYER,
+    FFN,
     build_node_instructions,
-    partition_layers,
+    describe,
+    even_split,
     ranges_from_counts,
 )
-from measure import gpt2_request
+from measure import model_request
 from measure import load as load_measurements
+from models import UnsupportedModel
 from planner import ORCH, best_spare
+from use_model import Model, load_current_model
 
 
-DEFAULT_SD_PATH = Path(__file__).resolve().parent / "gpt2_124M_state_dict.pt"
+class Ends:
+    """The two ends of the model, which stay with the orchestrator: token IDs to
+    hidden states, and hidden states to the next token ID."""
 
-_GPT2_ENC = tiktoken.get_encoding("gpt2")
+    def __init__(self, model: Model) -> None:
+        spec, w = model.spec, model.weights
+        self.embed = w[spec.embed].to(torch.float32)
+        self.positions = w[spec.position_embed].to(torch.float32) if spec.position_embed else None
+        self.output = self.embed if spec.output == spec.embed else w[spec.output].to(torch.float32)
+        self.norm = spec.final_norm
+        self.norm_weights = [w[x["name"]].to(torch.float32) for x in self.norm["weights"]]
 
+    @torch.no_grad()
+    def start(self, token_ids: list[int], first_position: int = 0) -> torch.Tensor:
+        x = self.embed[torch.tensor([token_ids], dtype=torch.long)]  # [1, T, width]
+        if self.positions is not None:
+            x = x + self.positions[first_position : first_position + len(token_ids)]
+        return x
 
-def tokenize(text: str) -> list[int]:
-    """Encode prompt text into GPT-2 BPE token IDs using tiktoken."""
-    return _GPT2_ENC.encode(text)
+    @torch.no_grad()
+    def logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Scores of every possible next token, from the last position. [1, vocab]"""
+        x, eps = hidden[:, -1, :], self.norm["params"]["eps"]
+        if self.norm["op"] == "rms_norm":
+            x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * self.norm_weights[0]
+        else:
+            x = F.layer_norm(x, (x.shape[-1],), *self.norm_weights, eps=eps)
+        return x @ self.output.T
 
-
-def decode_token(token_id: int) -> str:
-    """Decode a single GPT-2 token ID back into text."""
-    return _GPT2_ENC.decode([token_id])
-
-
-def load_state_dict(sd_path: Path = DEFAULT_SD_PATH) -> dict[str, torch.Tensor]:
-    if not sd_path.exists():
-        raise FileNotFoundError(
-            f"No weights found at {sd_path}. Run extract_weights.py first."
-        )
-    print(f"[OrchWorker] Loading GPT-2 weights from {sd_path}")
-    return torch.load(sd_path, map_location="cpu", weights_only=True)
-
-
-@torch.no_grad()
-def preprocess_embeddings(
-    token_ids: list[int], state_dict: dict[str, torch.Tensor], start_pos: int = 0
-) -> torch.Tensor:
-    idx = torch.tensor([token_ids], dtype=torch.long)  # [1, T]
-    pos = torch.arange(start_pos, start_pos + len(token_ids), dtype=torch.long).unsqueeze(0)
-    wte = state_dict["transformer.wte.weight"]
-    wpe = state_dict["transformer.wpe.weight"]
-    return wte[idx] + wpe[pos]  # [1, T, n_embd]
-
-
-@torch.no_grad()
-def predict_next_token(hidden: torch.Tensor, state_dict: dict[str, torch.Tensor]) -> tuple[int, str]:
-    ln_w = state_dict["transformer.ln_f.weight"]
-    ln_b = state_dict["transformer.ln_f.bias"]
-    wte = state_dict["transformer.wte.weight"]
-
-    normed = F.layer_norm(hidden, (hidden.shape[-1],), weight=ln_w, bias=ln_b, eps=1e-5)
-    last_hidden = normed[:, -1, :]  # [1, n_embd]
-    logits = last_hidden @ wte.T    # [1, vocab_size]
-    next_id = int(torch.argmax(logits, dim=-1).item())
-    return next_id, decode_token(next_id)
+    def next_token(self, hidden: torch.Tensor) -> int:
+        return int(torch.argmax(self.logits(hidden), dim=-1).item())
 
 
 @dataclass
@@ -114,7 +103,7 @@ class Pipeline:
     def __init__(
         self,
         client: OrchestratorClient,
-        state_dict: dict[str, torch.Tensor],
+        model: Model,
         insts: list[dict[str, Any]],
         chain: list[int],
         conv_id: int,
@@ -125,7 +114,8 @@ class Pipeline:
         max_recoveries: int,
     ) -> None:
         self.client = client
-        self.sd = state_dict
+        self.model = model
+        self.ends = Ends(model)
         self.insts = insts
         self.chain = chain
         self.conv_id = conv_id
@@ -171,9 +161,15 @@ class Pipeline:
         nid, inst = self.chain[stage], self.insts[stage]
         rtype, rmsg = self.client.send_json(nid, inst, MsgType.ASSIGN_CHAIN)
         self._check_reply(nid, "ASSIGN_CHAIN", rtype, rmsg)
-        count = send_weights_for_node(self.client, nid, inst, self.sd)
-        print(f"[Setup] Node {nid}: layers {inst['layer_start']}-{inst['layer_end']}, {count} weight tensors")
+        count = self._send_weights(stage, nid, inst)
+        print(f"[Setup] Node {nid}: {describe(inst)}, {count} weight messages")
         return 1 + count
+
+    def _send_weights(self, stage: int, nid: int, inst: dict[str, Any]) -> int:
+        try:
+            return send_weights_for_node(self.client, nid, inst, self.model.weights, self.model.spec.layer_prefix)
+        except NodeError as exc:
+            raise StepFailure(Failure("dead", stage, str(exc))) from exc
 
     def _wire(self, nodes: dict[int, dict[str, Any]], expected: dict[int, int]) -> None:
         """Point every stage at the next one (the last at the orchestrator), with the current generation."""
@@ -287,7 +283,7 @@ class Pipeline:
 
     def run_step(self, start: int, new_tokens: list[int]) -> torch.Tensor:
         end = start + len(new_tokens)
-        x = preprocess_embeddings(new_tokens, self.sd, start_pos=start)
+        x = self.ends.start(new_tokens, start)
         packet = pack_activation_tensor(x, conv_id=self.conv_id, start_pos=start, generation=self.gen)
         rtype, rmsg = self.client.send_bytes(self.chain[0], packet, MsgType.INFER_TASK)
         if rtype != MsgType.ACK:
@@ -324,11 +320,11 @@ class Pipeline:
             if nid not in self.chain and nid not in self.banned
             and n["alive"] and n["status"].get("worker_ok", True)
         ]
-        measured, links, _ = load_measurements(nodes)
-        inst = self.insts[stage]
-        n_layers = int(inst["layer_end"]) - int(inst["layer_start"]) + 1
+        measured, links, _ = load_measurements(nodes, self.model.spec.name)
+        kinds = [b["kind"] for b in self.insts[stage]["blocks"]]
         ends = [ORCH, *self.chain, ORCH]
-        return best_spare(free, n_layers, ends[stage], ends[stage + 2], measured, links, gpt2_request())
+        return best_spare(free, kinds.count(ATTN), kinds.count(FFN), ends[stage], ends[stage + 2],
+                          measured, links, model_request(self.model.spec, self.model.context))
 
     def recover(self, f: Failure, committed: int) -> int:
         """Repair the chain; return how many tokens every stage now holds in its cache."""
@@ -364,14 +360,14 @@ class Pipeline:
         for s in sorted(bad):
             old = self.chain[s]
             self.banned.add(old)
-            self.needs_rebuild.add(s)
+            if not self.insts[s]["stateless"]:
+                self.needs_rebuild.add(s)
             spare = self._pick_spare(nodes, s)
             if spare is None:
                 raise RuntimeError(f"No spare node with enough memory to replace stage {s + 1} (node {old}). "
                                    "Start another node and run again.")
             self.chain[s] = spare
-            inst = self.insts[s]
-            print(f"[Recovery] Stage {s + 1} (layers {inst['layer_start']}-{inst['layer_end']}): "
+            print(f"[Recovery] Stage {s + 1} ({describe(self.insts[s])}): "
                   f"node {old} -> node {spare}")
 
         # New generation: anything still in flight from the old chain is now stale.
@@ -389,23 +385,25 @@ class Pipeline:
         if committed == 0 or not rebuild:
             self.needs_rebuild.clear()
             return committed
-        if any(s > 0 and (s - 1) in self.needs_rebuild for s in rebuild):
+        # Each cache is rebuilt from the nearest earlier stage that keeps a log;
+        # FFN-only stages in between just compute the replay and pass it on.
+        source = {s: max((p for p in range(s) if not self.insts[p]["stateless"]), default=None) for s in rebuild}
+        if any(p in self.needs_rebuild for p in source.values()):
             self.needs_rebuild.clear()
-            print("[Recovery] Two neighbouring stages were replaced, so the previous node's log is gone: "
-                  "full re-prefill")
+            print("[Recovery] The node that kept the log was replaced too: full re-prefill")
             return 0
 
         # Rebuild each replacement's KV cache for the tokens every stage already holds.
         expected = {}
         for s in rebuild:
             if s == 0:
-                x = preprocess_embeddings(self.tokens[:committed], self.sd, start_pos=0)
+                x = self.ends.start(self.tokens[:committed])
                 pkt = pack_activation_tensor(x, conv_id=self.conv_id, start_pos=0, generation=self.gen)
                 self.client.send_bytes(self.chain[0], pkt, MsgType.REPLAY_TASK)
                 expected[self.chain[0]] = expected.get(self.chain[0], 0) + 1
                 print(f"[Recovery] Python replays {committed} tokens to node {self.chain[0]}")
             else:
-                prev = self.chain[s - 1]
+                prev = self.chain[source[s]]
                 self.client.send_bytes(prev, struct.pack("!QI", self.conv_id, committed), MsgType.REPLAY_FROM_LOG)
                 expected[prev] = expected.get(prev, 0) + 1
                 print(f"[Recovery] Node {prev} replays its log ({committed} tokens) to node {self.chain[s]}")
@@ -420,13 +418,8 @@ class Pipeline:
 
     # ---- generation ----------------------------------------------------------
     def generate(self, prompt: str, max_new_tokens: int, on_step=None) -> str:
-        self.tokens = tokenize(prompt)
+        self.tokens = self.model.tokenizer.encode(prompt)
         n_prompt = len(self.tokens)
-        limit = int(GPT2_SMALL_CONFIG["n_positions"])
-        if n_prompt + max_new_tokens > limit:
-            raise ValueError(f"Prompt ({n_prompt} tokens) + {max_new_tokens} new tokens exceeds "
-                             f"GPT-2's context window of {limit} tokens")
-        text = prompt
         committed = 0  # tokens every stage holds in its KV cache
         while len(self.tokens) - n_prompt < max_new_tokens:
             start = committed
@@ -451,12 +444,16 @@ class Pipeline:
             committed = start + len(new_tokens)
             if on_step is not None:
                 on_step(hidden)
-            next_id, next_tok = predict_next_token(hidden, self.sd)
+            next_id = self.ends.next_token(hidden)
             self.tokens.append(next_id)
-            text += next_tok
+            next_tok = self.model.tokenizer.decode([next_id])
             print(f"[Token {len(self.tokens) - n_prompt}] id={next_id} text={next_tok!r} "
                   f"(chain {self.chain}, generation {self.gen})")
-        return text
+            if next_id in self.model.stop_ids:
+                print("[Done] The model ended its text")
+                break
+        # Decoded together: one character can be spread over several tokens.
+        return prompt + self.model.tokenizer.decode(self.tokens[n_prompt:])
 
     def cleanup(self) -> None:
         # Replaced nodes that are still connected (hung, paused, slow) also hold
@@ -500,7 +497,7 @@ def read_chain(status: dict[str, Any]) -> tuple[list[int], list[int]]:
 
 def run_distributed_inference(
     prompt: str,
-    n_layers: int = GPT2_SMALL_CONFIG["n_layer"],
+    n_layers: int | None = None,
     max_new_tokens: int = 3,
     conv_id: int | None = None,
     hang_ms: int = 3000,
@@ -509,9 +506,19 @@ def run_distributed_inference(
     max_recoveries: int = 5,
     on_step=None,
 ) -> dict[str, Any]:
-    limit = int(GPT2_SMALL_CONFIG["n_positions"])
-    if len(tokenize(prompt)) + max_new_tokens > limit:
-        raise ValueError(f"Prompt + {max_new_tokens} new tokens exceeds GPT-2's context window of {limit} tokens")
+    model = load_current_model()
+    spec = model.spec
+    n_layers = n_layers or spec.n_layers
+    if not 1 <= n_layers <= spec.n_layers:
+        raise ValueError(f"{spec.name} has {spec.n_layers} layers, not {n_layers}")
+    n_prompt = len(model.tokenizer.encode(prompt))
+    if n_prompt == 0:
+        raise ValueError("The prompt is empty")
+    if n_prompt + max_new_tokens > model.context:
+        raise ValueError(f"The prompt ({n_prompt} tokens) + {max_new_tokens} new tokens exceeds the context of "
+                         f"{model.context} tokens" + (" (see use_model.py --context)"
+                                                      if model.context < spec.max_positions else ""))
+    print(f"[OrchWorker] Model {spec.name} ({spec.n_layers} layers)")
 
     with OrchestratorClient() as client:
         status = client.cluster_status()
@@ -519,20 +526,20 @@ def run_distributed_inference(
         initial_chain = list(chain)
         print(f"[OrchWorker] Chain {chain}, spares {spares or 'none (a failure cannot be recovered)'}")
 
-        counts = [int(k) for k in status.get("chain_layers", [])]
-        if counts and sum(counts) != n_layers:
-            raise RuntimeError(f"The chain splits {sum(counts)} layers but this run uses {n_layers}. "
+        layers = [float(k) for k in status.get("chain_layers", [])]  # e.g. 5.5; empty = even split
+        if layers and sum(layers) != n_layers:
+            raise RuntimeError(f"The chain splits {sum(layers):g} layers but this run uses {n_layers}. "
                                f"Type 'chain {' '.join(map(str, chain))}' for an even split.")
-        ranges = ranges_from_counts(counts) if counts else partition_layers(n_layers, len(chain))
-        insts = [build_node_instructions(s, e) for s, e in ranges]
-        state_dict = load_state_dict()
+        counts = [round(k * BLOCKS_PER_LAYER) for k in layers] or even_split(n_layers, len(chain))
+        ranges = ranges_from_counts(counts)
+        insts = [build_node_instructions(spec, s, e) for s, e in ranges]
 
         if conv_id is None:
             conv_id = client.allocate_conv_id()
         print(f"[OrchWorker] Orchestrator assigned conv_id={conv_id}")
 
         pipe = Pipeline(
-            client, state_dict, insts, chain, conv_id,
+            client, model, insts, chain, conv_id,
             hb_ms=int(status.get("hb_ms", 500)),
             hang_s=hang_ms / 1000.0,
             stall_s=stall_s,
@@ -546,15 +553,15 @@ def run_distributed_inference(
         if pipe.token_ms:
             real = statistics.median(pipe.token_ms)
             print(f"\nSpeed: {real:.1f} ms per token ({1000 / real:.1f} tokens/s)", end="")
-            plan = load_measurements({int(n["id"]): n for n in status["nodes"]})[2]
-            if plan and plan["chain"] == initial_chain == pipe.chain and plan["layers"] == counts:
+            plan = load_measurements({int(n["id"]): n for n in status["nodes"]}, spec.name)[2]
+            if plan and plan["chain"] == initial_chain == pipe.chain and plan["layers"] == layers:
                 print(f", predicted {plan['token_ms']:.1f} ms", end="")
             print()
         if pipe.recoveries:
             print(f"(recovered from {pipe.recoveries} failure(s); final chain {pipe.chain})")
         if pipe.chain != initial_chain:
             print("The orchestrator still has the old chain. To keep the repaired one, type there:\n"
-                  "  chain " + " ".join(f"{nid}:{e - s + 1}" for nid, (s, e) in zip(pipe.chain, ranges)))
+                  "  chain " + " ".join(f"{nid}:{k / BLOCKS_PER_LAYER:g}" for nid, k in zip(pipe.chain, counts)))
         return {"text": text, "tokens": pipe.tokens, "recoveries": pipe.recoveries,
                 "chain": pipe.chain, "token_ms": pipe.token_ms}
 
@@ -562,8 +569,8 @@ def run_distributed_inference(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Orchestrator preprocessing, prediction and fault recovery.")
     parser.add_argument("--prompt", default="Hello AI", help="Input prompt text")
-    parser.add_argument("--layers", type=int, default=GPT2_SMALL_CONFIG["n_layer"],
-                        help="Number of GPT-2 layers to run (default: all 12; fewer gives nonsense text)")
+    parser.add_argument("--layers", type=int, default=None,
+                        help="Number of layers to run (default: all; fewer gives nonsense text)")
     parser.add_argument("--tokens", type=int, default=20, help="Number of tokens to generate")
     parser.add_argument("--hang-ms", type=int, default=3000,
                         help="A busy node with no finished layer for this long counts as hung")
@@ -580,5 +587,5 @@ if __name__ == "__main__":
         )
     except ConnectionRefusedError:
         sys.exit("Error: no orchestrator on 127.0.0.1:8079. Start ./orchestrator first.")
-    except (RuntimeError, ValueError, OSError) as exc:
+    except (RuntimeError, ValueError, UnsupportedModel, OSError) as exc:
         sys.exit(f"Error: {exc}")

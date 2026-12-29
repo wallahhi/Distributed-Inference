@@ -10,6 +10,9 @@ gpt-2/models/
 # Saved by `chain auto`
 measurements.json
 
+# Written by use_model.py
+current_model.json
+
 # Python
 __pycache__/
 *.pyc

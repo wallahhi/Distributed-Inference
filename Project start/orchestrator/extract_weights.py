@@ -96,7 +96,8 @@ def extract_from_huggingface(n_layer: int = 12) -> dict[str, torch.Tensor]:
 def verify_against_operations(state_dict: dict[str, torch.Tensor]) -> None:
     """Run layer 0 through node/operations.py to verify weight shapes and execution."""
     import importlib.util
-    from instructions import build_node_instructions
+    from instructions import block_weights, layer_instructions
+    from models import GPT2_SMALL_CONFIG, describe_model
 
     ops_path = Path(__file__).resolve().parent.parent / "node" / "operations.py"
     spec = importlib.util.spec_from_file_location("operations", ops_path)
@@ -105,15 +106,14 @@ def verify_against_operations(state_dict: dict[str, torch.Tensor]) -> None:
     spec.loader.exec_module(ops_mod)
 
     device = ops_mod.get_device()
-    inst = build_node_instructions(0, 0)
+    inst = layer_instructions(describe_model(GPT2_SMALL_CONFIG, "gpt2"), 0, 0)
     layer0_weights = {
         w["name"]: state_dict[f"transformer.h.0.{w['name']}"].to(device)
-        for step in inst["operations"]
-        for w in step["weights"]
+        for _, w in block_weights(inst)
     }
 
-    x = torch.randn(1, 4, inst["n_embd"], dtype=torch.float32, device=device)
-    out = ops_mod.run_assigned_layers(x, {0: layer0_weights}, inst)
+    x = torch.randn(1, 4, inst["width"], dtype=torch.float32, device=device)
+    out = ops_mod.run_assigned_blocks(x, {0: layer0_weights}, inst)
     print(f"Verified layer 0 on {device}: output shape={tuple(out.shape)}, finite={bool(torch.isfinite(out).all())}")
 
 

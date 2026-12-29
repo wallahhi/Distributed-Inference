@@ -1,5 +1,8 @@
 torch
 numpy
 tiktoken
-# Only needed once, for `extract_weights.py --from-hf`
+safetensors
+tokenizers
+huggingface_hub
+# Only needed for `extract_weights.py --from-hf` and tests/test_models.py
 transformers

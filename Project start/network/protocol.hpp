@@ -14,6 +14,11 @@
 
 namespace dinf {
 
+// Raise this whenever messages or their contents change, here and in
+// orchestrator/controller.py. Computers running different versions are refused:
+// an old node would silently ignore messages it doesn't know.
+constexpr int kProtocolVersion = 4;
+
 enum class MsgType : uint8_t {
   // Connection & Health (0x01 - 0x0F)
   CONNECT = 0x01,
@@ -41,7 +46,7 @@ enum class MsgType : uint8_t {
   TASK_COMPLETE = 0x32,
   CLEAR_CACHE = 0x33,
   ALLOC_CONV_ID = 0x34,
-  REPLAY_TASK = 0x35,     // rebuild KV cache from a past input; never forwarded
+  REPLAY_TASK = 0x35,     // rebuild a KV cache from a past input; stops at the first node with a cache
   REPLAY_FROM_LOG = 0x36, // orch -> node: send your log for a conversation to the next node
   CLUSTER_STATUS = 0x37,  // Python -> orch: live status of every node (JSON reply)
   PROGRESS = 0x38,        // worker -> node.cpp: one more layer finished
